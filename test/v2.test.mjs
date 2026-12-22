@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import { SoulBookDB } from '../src/db.mjs';
@@ -9,9 +10,10 @@ import { detectFormat, parseChatLog, importSource } from '../src/importer.mjs';
 import { startServer } from '../src/server.mjs';
 import coopanionDef from '../src/coopanion.mjs';
 
-const TMP = 'D:/Antigravity/SoulBook/.v2-test-tmp';
-const MCP_ENTRY = path.resolve('src', 'mcp.mjs');
-const CLI_ENTRY = path.resolve('src', 'cli.mjs');
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const TMP = path.join(ROOT, '.v2-test-tmp');
+const MCP_ENTRY = path.join(ROOT, 'src', 'mcp.mjs');
+const CLI_ENTRY = path.join(ROOT, 'src', 'cli.mjs');
 
 function freshDir(name) {
   const d = path.join(TMP, name);
@@ -371,7 +373,7 @@ async function main() {
       db.close();
 
       const runScript = (scriptRel, args, stdinText = null) => new Promise((resolve, reject) => {
-        const child = spawn(process.execPath, [path.resolve(scriptRel), ...args], { stdio: ['pipe', 'pipe', 'pipe'] });
+        const child = spawn(process.execPath, [path.join(ROOT, scriptRel), ...args], { stdio: ['pipe', 'pipe', 'pipe'] });
         let out = '';
         child.stdout.on('data', (c) => (out += c.toString('utf8')));
         child.on('error', reject);
@@ -465,7 +467,7 @@ async function main() {
 
       // 13g. Multi-process concurrent writes to the SAME soulbook.db (busy_timeout torture test)
       const workerCode = `
-        import { SoulBookDB } from './src/db.mjs';
+        import { SoulBookDB } from ${JSON.stringify(new URL('../src/db.mjs', import.meta.url).href)};
         const dir = process.argv[1];
         const tag = process.argv[2];
         const db = new SoulBookDB(dir).open();

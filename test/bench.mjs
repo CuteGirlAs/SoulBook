@@ -2,10 +2,12 @@
 // Industrial Benchmark: 10,000 memories x 200 turns (Naive Dump-All vs SoulBook v2 SQLite+FTS5)
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { SoulBookDB } from '../src/db.mjs';
 
-const TMP = 'D:/Antigravity/SoulBook/.bench-v2-tmp';
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const TMP = path.join(ROOT, '.bench-v2-tmp');
 fs.rmSync(TMP, { recursive: true, force: true });
 fs.mkdirSync(TMP, { recursive: true });
 

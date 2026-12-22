@@ -4,6 +4,14 @@
   "type": "module",
   "description": "SoulBook: Zero-dependency, portable single-file SQLite+FTS5 memory, concept recall, pluggable evolving personality & universal chat-import engine (CLI / Skill / MCP / OpenAPI / Hooks) for any AI agent.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/CuteGirlAs/SoulBook.git"
+  },
+  "homepage": "https://github.com/CuteGirlAs/SoulBook#readme",
+  "bugs": {
+    "url": "https://github.com/CuteGirlAs/SoulBook/issues"
+  },
   "engines": {
     "node": ">=22.5.0"
   },
@@ -43,6 +51,7 @@
     "setup": "node bin/soulbook.mjs setup"
   },
   "files": [
+    "assets",
     "bin",
     "src",
     "hooks",

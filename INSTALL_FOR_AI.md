@@ -8,7 +8,7 @@
 
 ## Step 1 — Clone & Run One-Command Setup
 ```bash
-git clone <repo-url> SoulBook
+git clone https://github.com/CuteGirlAs/SoulBook.git
 cd SoulBook
 node bin/soulbook.mjs setup --dir ~/.soulbook --preset assistant --json
 ```
@@ -21,7 +21,7 @@ node bin/soulbook.mjs setup --dir ~/.soulbook --preset assistant --json
 node bin/soulbook.mjs doctor --dir ~/.soulbook --json
 npm test
 ```
-Confirm `doctor` outputs `"ok": true` and `npm test` prints `ALL 12 V2 INDUSTRIAL TESTS PASSED!`.
+Confirm `doctor` outputs `"ok": true` and `npm test` prints `ALL 14 V2 INDUSTRIAL TESTS PASSED!`.
 
 ## Step 3 — Optional: Wire MCP or Zero-Touch Auto-Hooks
 `setup --json` prints ready-to-paste `mcpConfig` and `hooksConfig`:
