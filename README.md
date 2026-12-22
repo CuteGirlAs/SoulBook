@@ -4,9 +4,9 @@
 
 <br />
 
+[![CI](https://github.com/CuteGirlAs/SoulBook/actions/workflows/ci.yml/badge.svg)](https://github.com/CuteGirlAs/SoulBook/actions/workflows/ci.yml)
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A522.5.0-339933?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-0ea5e9?style=flat-square)](package.json)
-[![Tests](https://img.shields.io/badge/tests-15%2F15%20passing-10b981?style=flat-square)](test/v2.test.mjs)
 [![MCP](https://img.shields.io/badge/MCP-2024--11--05-8b5cf6?style=flat-square)](src/mcp.mjs)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.1-ec4899?style=flat-square)](openapi.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square)](LICENSE)
