@@ -460,7 +460,7 @@ async function main() {
       // 13b. --version works
       const rVer = await runCli(['--version', '--json']);
       assert.equal(rVer.code, 0);
-      assert.equal(JSON.parse(rVer.stdout).version, '2.0.0');
+      assert.equal(JSON.parse(rVer.stdout).version, '2.1.0');
 
       // 13c. Custom chapter auto-registers & survives export --format md, plus delta=3 starts at L3
       const rCustom = await runCli([
@@ -548,7 +548,7 @@ async function main() {
     // T14: Optional Hybrid Semantic Vector Search (Local Mock OpenAI/Ollama Embedder + Graceful Offline Fallback)
     {
       const dir = freshDir('t14');
-      // Deterministic 4D semantic mock server: maps "布偶猫/汤圆/毛孩子" to same semantic axis [1,0,0,0]
+      // Deterministic 4D semantic mock server: maps niche expedition vocabulary outside all 16 built-in concept groups
       const mockEmbedServer = http.createServer((req, res) => {
         let raw = '';
         req.on('data', (c) => (raw += c));
@@ -558,8 +558,8 @@ async function main() {
           const data = inputs.map((txt, index) => {
             const s = String(txt);
             let vec = [0.0, 0.0, 0.0, 1.0];
-            if (/布偶猫|汤圆|毛孩子|宠物/.test(s)) vec = [0.98, 0.15, 0.0, 0.0];
-            else if (/滑雪|长白山|单板/.test(s)) vec = [0.0, 0.98, 0.15, 0.0];
+            if (/破冰船|极地|南极|冰川|科考/.test(s)) vec = [0.98, 0.15, 0.0, 0.0];
+            else if (/单板|雪场|粉雪/.test(s)) vec = [0.0, 0.98, 0.15, 0.0];
             return { index, embedding: vec };
           });
           res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -571,11 +571,11 @@ async function main() {
 
       try {
         const db = new SoulBookDB(dir).open();
-        db.write({ chapter: '01-people', title: '小猫', fact: '家中养着汤圆，品种是布偶猫', tags: ['布偶猫'] });
-        db.write({ chapter: '02-prefs', title: '运动', fact: '冬天最爱去长白山玩单板滑雪', tags: ['单板'] });
+        db.write({ chapter: '04-knowledge', title: '极地船', fact: '南极考察队使用的核心破冰船叫雪龙二号', tags: ['南极'] });
+        db.write({ chapter: '02-prefs', title: '雪场', fact: '冬天最爱去禾木滑野雪粉雪单板', tags: ['单板'] });
 
-        // Query with ZERO literal character overlap & OUTSIDE the 10 built-in concept groups
-        const pureLex = db.route('宠物毛孩子叫啥');
+        // Query with ZERO literal character overlap & OUTSIDE all 16 built-in concept groups
+        const pureLex = db.route('冰川科考物资准备');
         assert.equal(pureLex.hit, false, 'pure FTS5+concept baseline misses out-of-domain zero-overlap query');
 
         const idxRes = await db.reindexEmbeddings({ embedOpts: { url: embedUrl, model: 'mock-embed-v1' } });
@@ -583,17 +583,37 @@ async function main() {
         assert.equal(idxRes.indexed, 2);
         assert.equal(db.stats().embeddings, 2);
 
-        const hyb = await db.routeHybrid('宠物毛孩子叫啥', {
+        const hyb = await db.routeHybrid('冰川科考物资准备', {
           embedOpts: { url: embedUrl, model: 'mock-embed-v1' },
         });
         assert.equal(hyb.hit, true, 'hybrid vector recall must hit zero-overlap semantic query');
         assert.equal(hyb.hybrid, true);
-        assert.ok(hyb.items[0].fact.includes('汤圆'));
+        assert.ok(hyb.items[0].fact.includes('雪龙二号'));
         assert.equal(hyb.items[0].matchType, 'semantic');
+
+        // Verify prompt-recall hook ALSO honors hybrid embeddings when SOULBOOK_EMBED_URL is set!
+        const hookHyb = await new Promise((resolve, reject) => {
+          const child = spawn(
+            process.execPath,
+            [path.join(ROOT, 'hooks', 'prompt-recall.mjs'), '--dir', dir],
+            {
+              stdio: ['pipe', 'pipe', 'pipe'],
+              env: { ...process.env, SOULBOOK_EMBED_URL: embedUrl, SOULBOOK_EMBED_MODEL: 'mock-embed-v1' },
+            }
+          );
+          let out = '';
+          child.stdout.on('data', (c) => (out += c.toString('utf8')));
+          child.on('error', reject);
+          child.on('close', (code) => resolve({ code, stdout: out.trim() }));
+          child.stdin.write(JSON.stringify({ prompt: '冰川科考物资准备' }));
+          child.stdin.end();
+        });
+        assert.equal(hookHyb.code, 0);
+        assert.ok(hookHyb.stdout.includes('雪龙二号') && hookHyb.stdout.includes('hybrid'), `prompt-recall hook must use hybrid recall: ${hookHyb.stdout}`);
 
         // Close mock server and verify graceful fallback to FTS5 without crashing!
         await new Promise((r) => mockEmbedServer.close(r));
-        const fb = await db.routeHybrid('汤圆', {
+        const fb = await db.routeHybrid('雪龙二号', {
           embedOpts: { url: embedUrl, model: 'mock-embed-v1', timeoutMs: 1000 },
         });
         assert.equal(fb.hit, true, 'offline embedder must gracefully fall back to FTS5');
@@ -603,10 +623,113 @@ async function main() {
       } finally {
         try { mockEmbedServer.close(); } catch {}
       }
-      console.log('PASS T14: optional hybrid vector search (zero-overlap semantic hit + graceful offline fallback)');
+      console.log('PASS T14: optional hybrid vector search (zero-overlap semantic hit, hook wiring & offline fallback)');
     }
 
-    console.log('\nALL 14 V2 INDUSTRIAL TESTS PASSED!');
+    // T15: v2.1 Hardening (Antigravity protojson hooks + debounce + capture hint, demo, security guard, truncation warning, OpenAPI 3.1)
+    {
+      const fakeHome = freshDir('t15-home');
+      fs.mkdirSync(path.join(fakeHome, '.gemini', 'config'), { recursive: true });
+      const dir = path.join(fakeHome, 'book');
+
+      const rSetup = await runCli(['setup', '--dir', dir, '--target', 'antigravity', '--home', fakeHome, '--json']);
+      assert.equal(rSetup.code, 0, rSetup.stderr);
+      const agyHooksPath = path.join(fakeHome, '.gemini', 'config', 'plugins', 'soulbook', 'hooks.json');
+      const agyHooks = JSON.parse(fs.readFileSync(agyHooksPath, 'utf8'));
+      assert.ok(agyHooks['soulbook-auto-recall'].SessionStart, 'Antigravity hook must register SessionStart');
+      assert.ok(agyHooks['soulbook-auto-recall'].PreInvocation, 'Antigravity hook must register PreInvocation (not UserPromptSubmit)');
+      assert.equal(agyHooks['soulbook-auto-recall'].UserPromptSubmit, undefined);
+      assert.ok(agyHooks['soulbook-auto-recall'].PreInvocation[0].command.includes('--format antigravity'));
+
+      const db = new SoulBookDB(dir).open();
+      db.write({ chapter: '01-people', title: '小猫', fact: '家里养了一只布偶猫叫汤圆', tags: ['猫'] });
+      db.close();
+
+      const runHook = (scriptRel, args, stdinObj) => new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [path.join(ROOT, scriptRel), ...args], { stdio: ['pipe', 'pipe', 'pipe'] });
+        let out = '';
+        child.stdout.on('data', (c) => (out += c.toString('utf8')));
+        child.on('error', reject);
+        child.on('close', (code) => resolve({ code, stdout: out.trim() }));
+        if (stdinObj !== undefined) child.stdin.write(JSON.stringify(stdinObj));
+        child.stdin.end();
+      });
+
+      // 15a. Antigravity SessionStart outputs strict protojson
+      const agyStart = await runHook('hooks/session-start.mjs', ['--dir', dir, '--format', 'antigravity'], { conversationId: 'c1' });
+      assert.equal(agyStart.code, 0);
+      const agyStartJson = JSON.parse(agyStart.stdout);
+      assert.ok(agyStartJson.injectSteps?.[0]?.systemMessage?.systemMessage?.includes('SoulBook Session Prefix'));
+
+      // 15b. Antigravity PreInvocation reads lastUserInput & recalls via new c_pet concept group
+      const agyHit = await runHook('hooks/prompt-recall.mjs', ['--dir', dir, '--format', 'antigravity'], {
+        invocationNum: 0,
+        lastUserInput: '帮我查查宠物粮买哪种好',
+      });
+      const agyHitJson = JSON.parse(agyHit.stdout);
+      assert.ok(agyHitJson.injectSteps?.[0]?.systemMessage?.systemMessage?.includes('汤圆'), `expected pet recall: ${agyHit.stdout}`);
+
+      // 15c. Antigravity PreInvocation debounces invocationNum > 0 -> returns {}
+      const agyDebounce = await runHook('hooks/prompt-recall.mjs', ['--dir', dir, '--format', 'antigravity'], {
+        invocationNum: 2,
+        lastUserInput: '帮我查查宠物粮买哪种好',
+      });
+      assert.deepEqual(JSON.parse(agyDebounce.stdout), {}, 'invocationNum > 0 must debounce to empty {}');
+
+      // 15d. Capture hint fires when user states durable preference change
+      const agyCapture = await runHook('hooks/prompt-recall.mjs', ['--dir', dir, '--format', 'antigravity'], {
+        invocationNum: 0,
+        lastUserInput: '记住我以后改喝无糖绿茶了',
+      });
+      const agyCapJson = JSON.parse(agyCapture.stdout);
+      assert.ok(
+        agyCapJson.injectSteps?.[0]?.systemMessage?.systemMessage?.includes('SoulBook Capture Hint'),
+        `expected capture hint: ${agyCapture.stdout}`
+      );
+
+      // 15e. Interactive 3-second showcase `soulbook demo --json`
+      const rDemo = await runCli(['demo', '--json']);
+      assert.equal(rDemo.code, 0, rDemo.stderr);
+      const demoData = JSON.parse(rDemo.stdout);
+      assert.equal(demoData.ok, true);
+      assert.equal(demoData.prefixFrozenUnchanged, true);
+      assert.equal(demoData.casualGate.reason, 'casual');
+      assert.equal(demoData.paraphrasedRecallEn.hit, true);
+      assert.equal(demoData.paraphrasedRecallZh.hit, true);
+      assert.equal(demoData.personaEvolution.rolledBack, true);
+
+      // 15f. Non-loopback HTTP bind without --token MUST be rejected
+      await assert.rejects(
+        () => startServer({ dir, host: '0.0.0.0', port: 0 }),
+        /Refusing to bind non-loopback host/
+      );
+
+      // 15g. Importer warns explicitly instead of silently truncating when maxChunks is exceeded
+      const bigLogPath = path.join(fakeHome, 'big.txt');
+      const lines = Array.from({ length: 120 }, (_, i) => `User: 这是第 ${i + 1} 条测试对话记录，内容足够长以便触发分块截断检测。`).join('\n');
+      fs.writeFileSync(bigLogPath, lines, 'utf8');
+      const impDb = new SoulBookDB(dir).open();
+      const impPlan = await importSource(impDb, bigLogPath, { mode: 'plan', maxChunks: 1, maxChars: 400 });
+      impDb.close();
+      assert.equal(impPlan.ok, true);
+      assert.equal(impPlan.truncated, true);
+      assert.ok(impPlan.truncatedTurns > 0);
+      assert.ok(impPlan.warning && impPlan.warning.includes('--max-chunks'));
+
+      // 15h. OpenAPI 3.1 schema completeness check
+      const spec = JSON.parse(fs.readFileSync(path.join(ROOT, 'openapi.json'), 'utf8'));
+      assert.equal(spec.openapi, '3.1.0');
+      assert.ok(spec.components?.schemas?.MemoryEntry);
+      for (const [p, ops] of Object.entries(spec.paths)) {
+        for (const [m, op] of Object.entries(ops)) {
+          assert.ok(op.operationId && op.responses, `OpenAPI ${m.toUpperCase()} ${p} missing operationId/responses`);
+        }
+      }
+
+      console.log('PASS T15: Antigravity protojson hooks + debounce + capture hints, demo, server guard, import truncation warning & OpenAPI 3.1');
+    }
+
+    console.log('\nALL 15 V2.1 INDUSTRIAL TESTS PASSED!');
   } finally {
     try { fs.rmSync(TMP, { recursive: true, force: true }); } catch {}
   }

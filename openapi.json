@@ -2,59 +2,515 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SoulBook Local Engine API",
-    "version": "2.0.0",
-    "description": "Standard local HTTP/JSON interface for SoulBook SQLite+FTS5 memory, bilingual concept recall, pluggable persona presets & bounded evolution, dreaming/forgetting, and universal chat import."
+    "version": "2.1.0",
+    "description": "Standard local HTTP/JSON interface for SoulBook SQLite+FTS5 memory, bilingual concept recall, optional hybrid vectors, pluggable persona presets & bounded evolution, dreaming/forgetting, and universal chat import.",
+    "license": {
+      "name": "MIT",
+      "url": "https://opensource.org/licenses/MIT"
+    }
   },
-  "servers": [{ "url": "http://127.0.0.1:3847" }],
+  "servers": [
+    {
+      "url": "http://127.0.0.1:3847",
+      "description": "Local SoulBook HTTP engine"
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Required when server is started with --token (mandatory for non-loopback hosts)."
+      }
+    },
+    "schemas": {
+      "ErrorResponse": {
+        "type": "object",
+        "required": ["ok", "error"],
+        "properties": {
+          "ok": { "type": "boolean", "const": false },
+          "error": { "type": "string" }
+        }
+      },
+      "MemoryEntry": {
+        "type": "object",
+        "required": ["id", "chapter", "title", "fact", "level", "hits", "status"],
+        "properties": {
+          "id": { "type": "string" },
+          "chapter": { "type": "string", "example": "02-prefs" },
+          "title": { "type": "string", "example": "Drinks" },
+          "fact": { "type": "string", "example": "Quit coffee, now drinks unsweetened oolong tea." },
+          "tags": { "type": "array", "items": { "type": "string" } },
+          "level": { "type": "integer", "minimum": 1, "maximum": 3 },
+          "hits": { "type": "integer", "minimum": 1 },
+          "status": { "type": "string", "enum": ["active", "archived", "superseded"] },
+          "score": { "type": "number" },
+          "updated_at": { "type": "integer" }
+        }
+      },
+      "WriteEntryRequest": {
+        "type": "object",
+        "required": ["fact"],
+        "properties": {
+          "chapter": { "type": "string", "default": "02-prefs" },
+          "title": { "type": "string" },
+          "fact": { "type": "string", "minLength": 1 },
+          "tags": { "type": "array", "items": { "type": "string" } },
+          "delta": { "type": "integer", "default": 1 },
+          "replaces": { "type": "string", "description": "Keyword or entry ID of older conflicting fact to supersede" },
+          "source": { "type": "string", "default": "api" }
+        }
+      },
+      "RouteRequest": {
+        "type": "object",
+        "required": ["query"],
+        "properties": {
+          "query": { "type": "string", "minLength": 1 },
+          "topK": { "type": "integer", "minimum": 1, "maximum": 20, "default": 3 },
+          "force": { "type": "boolean", "default": false },
+          "hybrid": { "type": "boolean", "default": false }
+        }
+      },
+      "RouteResponse": {
+        "type": "object",
+        "required": ["hit", "reason", "ms", "items"],
+        "properties": {
+          "hit": { "type": "boolean" },
+          "reason": { "type": "string", "enum": ["casual", "matched", "no-match", "empty", "no-tokens"] },
+          "ms": { "type": "number" },
+          "hybrid": { "type": "boolean" },
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/MemoryEntry" } }
+        }
+      }
+    }
+  },
+  "security": [{ "bearerAuth": [] }],
   "paths": {
     "/v1/health": {
-      "get": { "summary": "Engine health, schema version, active preset, and database stats" }
+      "get": {
+        "operationId": "getHealth",
+        "summary": "Engine health, schema version, active preset, and database stats",
+        "responses": {
+          "200": {
+            "description": "Engine health and stats",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "version", "stats"],
+                  "properties": {
+                    "ok": { "type": "boolean" },
+                    "version": { "type": "string" },
+                    "stats": { "type": "object" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     },
     "/v1/openapi.json": {
-      "get": { "summary": "Return this OpenAPI 3.1 specification" }
+      "get": {
+        "operationId": "getOpenApiSpec",
+        "summary": "Return this OpenAPI 3.1 specification",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.1 JSON document",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          }
+        }
+      }
     },
     "/v1/prefix": {
-      "get": { "summary": "Get frozen L0 session prefix (cache-safe)" },
-      "post": { "summary": "Explicitly refresh frozen L0 prefix at session boundary" }
+      "get": {
+        "operationId": "getPrefix",
+        "summary": "Get frozen L0 session prefix (KV-cache safe)",
+        "responses": {
+          "200": {
+            "description": "Frozen L0 prefix string",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": { "type": "boolean" },
+                    "prefix": { "type": "string" },
+                    "chars": { "type": "integer" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "refreshPrefix",
+        "summary": "Explicitly refresh frozen L0 prefix at session boundary",
+        "responses": {
+          "200": {
+            "description": "Refreshed L0 prefix",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": { "type": "boolean" },
+                    "prefix": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     },
     "/v1/route": {
-      "post": { "summary": "Zero-SQL casual gate + FTS5, concept-bridge & optional hybrid vector recall" }
+      "post": {
+        "operationId": "routeMemory",
+        "summary": "Zero-SQL casual gate + FTS5, concept-bridge & optional hybrid vector recall",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/RouteRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Recall result",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/RouteResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing or invalid query",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          }
+        }
+      }
     },
     "/v1/embed": {
-      "post": { "summary": "Index optional semantic embeddings via local Ollama or OpenAI-compatible API" }
+      "post": {
+        "operationId": "embedEntries",
+        "summary": "Index optional semantic embeddings via local Ollama or OpenAI-compatible API",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "id": { "type": "string", "description": "Optional single entry ID to embed" },
+                  "force": { "type": "boolean", "default": false }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Embedding indexing result",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          },
+          "400": {
+            "description": "Embedding provider not configured or failed",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          }
+        }
+      }
     },
     "/v1/entries": {
-      "get": { "summary": "List active memory entries with IDs (filterable by chapter/level/limit)" },
-      "post": { "summary": "Write, reinforce, or conflict-override a memory entry" }
+      "get": {
+        "operationId": "listEntries",
+        "summary": "List active memory entries with IDs (filterable by chapter/level/limit)",
+        "parameters": [
+          { "name": "chapter", "in": "query", "schema": { "type": "string" } },
+          { "name": "level", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 3 } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "default": 50 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "List of active entries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": { "type": "boolean" },
+                    "items": { "type": "array", "items": { "$ref": "#/components/schemas/MemoryEntry" } }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "writeEntry",
+        "summary": "Write, reinforce, or conflict-override a memory entry",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/WriteEntryRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Entry created, reinforced, or replaced",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          }
+        }
+      }
     },
     "/v1/entries/{id}": {
-      "delete": { "summary": "Archive (or hard-delete with ?hard=true) a specific memory entry by ID" }
+      "delete": {
+        "operationId": "forgetEntry",
+        "summary": "Archive (or hard-delete with ?hard=true) a specific memory entry by ID",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "hard", "in": "query", "schema": { "type": "boolean", "default": false } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Entry archived or deleted",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          },
+          "404": {
+            "description": "Entry not found",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          }
+        }
+      }
     },
     "/v1/preset": {
-      "get": { "summary": "Get current persona preset (assistant/engineer/companion) and available presets" },
-      "post": { "summary": "Switch persona preset (auto-creates rollback snapshot)" }
+      "get": {
+        "operationId": "getPreset",
+        "summary": "Get current persona preset (assistant/engineer/companion) and available presets",
+        "responses": {
+          "200": {
+            "description": "Active preset and traits",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          }
+        }
+      },
+      "post": {
+        "operationId": "switchPreset",
+        "summary": "Switch persona preset (auto-creates rollback snapshot)",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["preset"],
+                "properties": {
+                  "preset": { "type": "string", "enum": ["assistant", "engineer", "companion"] },
+                  "reason": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Preset switched",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          }
+        }
+      }
     },
     "/v1/traits": {
-      "get": { "summary": "Read current personality dimensions and snapshot history" },
-      "patch": { "summary": "Bounded personality evolution (±8 clamp + optional allowCustom + auto snapshot)" }
+      "get": {
+        "operationId": "getTraits",
+        "summary": "Read current personality dimensions and snapshot history",
+        "responses": {
+          "200": {
+            "description": "Current personality state",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "tuneTraits",
+        "summary": "Bounded personality evolution (±8 clamp + optional allowCustom + auto snapshot)",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["changes"],
+                "properties": {
+                  "changes": { "type": "object", "additionalProperties": { "type": "number" } },
+                  "reason": { "type": "string" },
+                  "allowCustom": { "type": "boolean", "default": false }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Applied bounded trait adjustments",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          }
+        }
+      }
     },
     "/v1/rollback": {
-      "post": { "summary": "Restore personality state from latest or specified snapshotId" }
+      "post": {
+        "operationId": "rollbackTraits",
+        "summary": "Restore personality state from latest or specified snapshotId",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": { "snapshotId": { "type": "string" } }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Traits restored",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          }
+        }
+      }
     },
     "/v1/dream": {
-      "post": { "summary": "Run memory consolidation, deduplication, and stale L1 decay" }
+      "post": {
+        "operationId": "runDream",
+        "summary": "Run memory consolidation, deduplication, and stale L1 decay",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "decayDays": { "type": "integer", "minimum": 0, "default": 45 },
+                  "dryRun": { "type": "boolean", "default": false }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Dream consolidation summary",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          }
+        }
+      }
     },
     "/v1/import": {
-      "post": { "summary": "Parse and import ChatGPT/Claude/WeChat/JSONL/TXT logs" }
+      "post": {
+        "operationId": "importChatLogs",
+        "summary": "Parse and import ChatGPT/Claude/WeChat/JSONL/TXT logs",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["inputPath"],
+                "properties": {
+                  "inputPath": { "type": "string" },
+                  "format": { "type": "string", "enum": ["auto", "chatgpt", "claude", "wechat", "jsonl", "text"], "default": "auto" },
+                  "mode": { "type": "string", "enum": ["auto", "ai", "plan", "heuristic"], "default": "auto" },
+                  "dryRun": { "type": "boolean", "default": false },
+                  "maxChunks": { "type": "integer", "minimum": 1, "default": 20 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Import result or chunk distillation plan",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          }
+        }
+      }
     },
     "/v1/ingest": {
-      "post": { "summary": "Bulk transactional ingest of distilled structured entries" }
+      "post": {
+        "operationId": "ingestBatch",
+        "summary": "Bulk transactional ingest of distilled structured entries",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["entries"],
+                "properties": {
+                  "entries": { "type": "array", "items": { "$ref": "#/components/schemas/WriteEntryRequest" } },
+                  "source": { "type": "string" },
+                  "traitHints": { "type": "object", "additionalProperties": { "type": "number" } }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Batch ingestion stats",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          }
+        }
+      }
     },
     "/v1/learn": {
-      "post": { "summary": "On-demand zero-key web lookup (domestic + global) or public URL fetch" }
+      "post": {
+        "operationId": "webLearn",
+        "summary": "On-demand zero-key web lookup (domestic + global) or public URL fetch",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "query": { "type": "string" },
+                  "url": { "type": "string", "format": "uri" },
+                  "scope": { "type": "string", "enum": ["auto", "cn", "global"], "default": "auto" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Fetched raw reference material for distillation",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          }
+        }
+      }
     },
     "/v1/export": {
-      "get": { "summary": "Export database as portable JSON or human-readable Markdown (?format=json|md)" }
+      "get": {
+        "operationId": "exportDatabase",
+        "summary": "Export database as portable JSON or human-readable Markdown",
+        "parameters": [
+          { "name": "format", "in": "query", "schema": { "type": "string", "enum": ["json", "md"], "default": "json" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Exported SoulBook snapshot",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          }
+        }
+      }
     }
   }
 }

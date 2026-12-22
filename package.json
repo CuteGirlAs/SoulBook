@@ -1,6 +1,6 @@
 {
   "name": "soulbook-ai",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "type": "module",
   "description": "SoulBook: Zero-dependency, portable single-file SQLite+FTS5 memory, concept recall, pluggable evolving personality & universal chat-import engine (CLI / Skill / MCP / OpenAPI / Hooks) for any AI agent.",
   "license": "MIT",
@@ -47,6 +47,7 @@
   "scripts": {
     "test": "node test/v2.test.mjs",
     "bench": "node test/bench.mjs",
+    "demo": "node bin/soulbook.mjs demo",
     "doctor": "node bin/soulbook.mjs doctor",
     "setup": "node bin/soulbook.mjs setup"
   },

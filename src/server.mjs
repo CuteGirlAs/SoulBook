@@ -7,7 +7,8 @@ import { importSource } from "./importer.mjs";
 import { learnTopic, fetchPublicUrl } from "./web-learn.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = "2.0.0";
+const VERSION = "2.1.0";
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 const MAX_BODY_BYTES = 5 * 1024 * 1024;
 const OPENAPI_PATH = path.join(__dirname, "..", "openapi.json");
 
@@ -336,7 +337,14 @@ export async function startServer({
   host = "127.0.0.1",
   port = 3847,
   token = "",
+  allowInsecureRemote = false,
 } = {}) {
+  const normalizedHost = String(host || "127.0.0.1").trim().toLowerCase();
+  if (!LOOPBACK_HOSTS.has(normalizedHost) && !token && !allowInsecureRemote) {
+    throw new Error(
+      `Refusing to bind non-loopback host "${host}" without --token authentication. Pass --token <secret> to protect local memory & file endpoints.`
+    );
+  }
   let instance = db;
   const ownedDb = !instance;
   if (!instance) {

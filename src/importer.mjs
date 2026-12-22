@@ -583,23 +583,27 @@ export function chunkTurns(turns, { maxChars = 4500, maxChunks = 30 } = {}) {
 // ────────────────────────────────────────────────────────────────────────────
 
 const HEURISTIC_TRIGGERS = [
-  { re: /(我叫|我的?名字|我姓|call me|my name is|i'?m called)/i, chapter: "01-people", tags: ["identity"] },
-  { re: /(我住在|我来自|i live in|i'?m from|i live at|i'?m based in)/i, chapter: "01-people", tags: ["location"] },
-  { re: /(i work at|i work for|我在.{1,20}(?:工作|上班))/i, chapter: "01-people", tags: ["work"] },
-  { re: /(我喜欢|我最爱|我爱|我偏好|我比较喜欢|我享受|i like|i love|i enjoy|i prefer|i'?m into|i'?m fond of)/i, chapter: "02-prefs", tags: ["preference"] },
-  { re: /(我不喜欢|我讨厌|我厌恶|我恨|i hate|i dislike|i don'?t like|i can'?t stand|i detest)/i, chapter: "02-prefs", tags: ["dislike"] },
-  { re: /(我习惯|我平时|我通常|我经常|我总是|我从不|i usually|i always|i often|i never|i tend to|i typically)/i, chapter: "02-prefs", tags: ["habit"] },
-  { re: /(记住|请记住|要记得|remember that|please remember)/i, chapter: "02-prefs", tags: ["note"] },
+  { re: /(我叫|我的?名字|我姓|叫我|我是做|我从事|call me|my name is|i'?m called|i'?m a\s+\w+)/i, chapter: "01-people", tags: ["identity"] },
+  { re: /(我住在|我来自|我搬去|我在.{1,12}生活|i live in|i'?m from|i live at|i'?m based in|i moved to)/i, chapter: "01-people", tags: ["location"] },
+  { re: /(i work at|i work for|我在.{1,20}(?:工作|上班)|我换了工作)/i, chapter: "01-people", tags: ["work"] },
+  { re: /(我养了|我家的?(?:猫|狗|宠物)|i have a (?:cat|dog|pet)|my (?:cat|dog|pet))/i, chapter: "01-people", tags: ["pet"] },
+  { re: /(我戒了|我戒掉|我改喝|我改吃|我改用|我换成|我现在只|i quit|i switched to|i only drink|i only use|i'?m allergic to|i can'?t eat)/i, chapter: "02-prefs", tags: ["preference", "update"] },
+  { re: /(我喜欢|我最爱|我爱|我偏好|我比较喜欢|我享受|我挺喜欢|my favorite|i like|i love|i enjoy|i prefer|i'?m into|i'?m fond of)/i, chapter: "02-prefs", tags: ["preference"] },
+  { re: /(我不喜欢|我讨厌|我厌恶|我恨|我最烦|我受不了|我不吃|我不喝|i hate|i dislike|i don'?t like|i can'?t stand|i detest)/i, chapter: "02-prefs", tags: ["dislike"] },
+  { re: /(我习惯|我平时|我通常|我经常|我总是|我从不|我一般|我不怎么|i usually|i always|i often|i never|i tend to|i typically)/i, chapter: "02-prefs", tags: ["habit"] },
+  { re: /(记住|请记住|要记得|帮我记|remember that|please remember|don'?t forget)/i, chapter: "02-prefs", tags: ["note"] },
 ];
 
 const TRIGGER_PREFIXES = [
-  "我喜欢", "我最爱", "我爱", "我讨厌", "我不喜欢", "我偏好", "我比较喜欢", "我享受",
-  "我习惯", "我平时", "我通常", "我经常", "我总是", "我从不",
-  "我叫", "我的名字是", "我的名字", "我姓", "我住在", "我来自", "记住", "请记住", "要记得",
-  "i like", "i love", "i enjoy", "i prefer", "i hate", "i dislike", "i don't like",
+  "我喜欢", "我最爱", "我爱", "我讨厌", "我不喜欢", "我偏好", "我比较喜欢", "我享受", "我挺喜欢", "我最烦", "我受不了",
+  "我戒了", "我戒掉", "我改喝", "我改吃", "我改用", "我换成", "我现在只", "我不吃", "我不喝",
+  "我习惯", "我平时", "我通常", "我经常", "我总是", "我从不", "我一般", "我不怎么",
+  "我叫", "叫我", "我的名字是", "我的名字", "我姓", "我住在", "我来自", "我搬去", "我养了", "记住", "请记住", "要记得", "帮我记",
+  "i like", "i love", "i enjoy", "i prefer", "i hate", "i dislike", "i don't like", "my favorite",
+  "i quit", "i switched to", "i only drink", "i only use", "i'm allergic to", "i can't eat",
   "i usually", "i always", "i often", "i never", "i tend to", "i typically",
-  "my name is", "call me", "i'm called", "i live in", "i'm from", "i'm based in",
-  "remember that", "please remember", "i work at", "i work for",
+  "my name is", "call me", "i'm called", "i live in", "i'm from", "i'm based in", "i moved to",
+  "remember that", "please remember", "don't forget", "i work at", "i work for",
 ];
 
 function deriveTitle(fact) {
@@ -876,8 +880,15 @@ export async function importSource(db, inputPath, options = {}) {
   }
 
   const chunks = chunkTurns(allTurns, { maxChars, maxChunks });
+  const chunkedTurns = chunks.reduce((sum, c) => sum + (c.turnCount || 0), 0);
+  const truncatedTurns = Math.max(0, allTurns.length - chunkedTurns);
+  const truncated = truncatedTurns > 0;
   const creds = resolveLlmCreds({ apiBase, apiKey, model });
   const chosenMode = mode === "auto" ? (creds.apiKey ? "ai" : "heuristic") : mode;
+
+  const truncationWarning = truncated
+    ? `Input reached --max-chunks=${maxChunks}: ${chunkedTurns}/${allTurns.length} turns included (${truncatedTurns} older/remaining turns skipped). Re-run with a larger --max-chunks to process more.`
+    : undefined;
 
   if (chosenMode === "plan") {
     return {
@@ -886,10 +897,14 @@ export async function importSource(db, inputPath, options = {}) {
       files: files.length,
       formats: Array.from(detectedFormats),
       totalTurns: allTurns.length,
+      processedTurns: chunkedTurns,
+      truncated,
+      truncatedTurns,
+      warning: truncationWarning,
       chunks: chunks.map((c, idx) => ({
         index: idx + 1,
         chars: c.text.length,
-        turns: c.turns,
+        turns: c.turnCount,
         preview: c.text.slice(0, 120).replace(/\s+/g, " "),
         text: c.text,
       })),
@@ -928,6 +943,10 @@ export async function importSource(db, inputPath, options = {}) {
     files: files.length,
     formats: Array.from(detectedFormats),
     totalTurns: allTurns.length,
+    processedTurns: chosenMode === "heuristic" ? allTurns.length : chunkedTurns,
+    truncated: chosenMode === "heuristic" ? false : truncated,
+    truncatedTurns: chosenMode === "heuristic" ? 0 : truncatedTurns,
+    warning: chosenMode === "heuristic" ? undefined : truncationWarning,
     chunks: chunks.length,
     failedChunks,
     extractedCount: extracted.length,
@@ -935,7 +954,7 @@ export async function importSource(db, inputPath, options = {}) {
     ingest: ingestStats,
     tune: tuneResult,
     hint: chosenMode === "heuristic" && !creds.apiKey
-      ? "当前为免Key规则提取；设置 DEEPSEEK_API_KEY/SOULBOOK_LLM_KEY 用 --mode ai，或用 --mode plan 交给当前 AI 蒸馏后管道回灌。"
+      ? "当前为免Key规则提取（仅抓明确表达句式）；建议设置 DEEPSEEK_API_KEY/SOULBOOK_LLM_KEY 用 --mode ai，或用 --mode plan 交给当前 AI 蒸馏后管道回灌。"
       : undefined,
   };
 }

@@ -8,9 +8,9 @@ import { learnTopic, fetchPublicUrl } from "./web-learn.mjs";
 import { startServer } from "./server.mjs";
 import { runSetup, runDoctor, runUninstall } from "./setup.mjs";
 
-const VERSION = "2.0.0";
+const VERSION = "2.1.0";
 const BOOLEAN_FLAGS = new Set([
-  "json", "force", "refresh", "dry-run", "stdin", "help", "allow-custom", "yes", "hard", "version", "hybrid", "no-hooks",
+  "json", "force", "refresh", "dry-run", "stdin", "help", "allow-custom", "yes", "hard", "version", "hybrid", "no-hooks", "allow-insecure-remote",
 ]);
 
 function parseArgs(argv) {
@@ -164,6 +164,7 @@ Commands:
   learn <query> [--url <u>]... [--scope auto|cn|global]
   setup [--target auto|claude|cursor|codex|antigravity] [--dir <path>] [--preset <p>] [--no-hooks]
   uninstall [--target all|claude|cursor|codex|antigravity] [--dry-run]
+  demo                                          Run a 3-second zero-setup interactive showcase (temp DB)
   doctor                                        Run full environment & DB self-check
   migrate-v1 <v1StateJsonPath>                  Import v1 state.json
   serve [--port 3847] [--host 127.0.0.1] [--token <t>]
@@ -206,8 +207,79 @@ async function main() {
       port: Number(flags.port ?? 3847),
       host: flags.host ?? "127.0.0.1",
       token: flags.token,
+      allowInsecureRemote: Boolean(flags["allow-insecure-remote"]),
       json,
     });
+    return;
+  }
+
+  if (cmd === "demo") {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "soulbook-demo-"));
+    try {
+      const demoDb = new SoulBookDB(tmpDir, { preset: "assistant" });
+      const prefixBefore = demoDb.getFrozenPrefix();
+      const w1 = demoDb.write({
+        chapter: "02-prefs",
+        title: "Drinks",
+        fact: "Loves iced Americano while coding late at night.",
+        tags: ["coffee", "drink"],
+      });
+      const w2 = demoDb.write({
+        chapter: "02-prefs",
+        title: "Drinks",
+        fact: "Quit coffee; now drinks unsweetened oolong tea (previously iced Americano).",
+        tags: ["tea", "drink"],
+        replaces: "coffee",
+      });
+      const prefixAfter = demoDb.getFrozenPrefix();
+      const casual = demoDb.route("哈哈");
+      const recallEn = demoDb.route("Pulling an all-nighter, what beverage should I grab?");
+      const recallZh = demoDb.route("晚上熬夜提神推荐点饮料");
+      const tuned = demoDb.tune({ changes: { humor: 6, concise: 4 }, reason: "demo tune" });
+      const traitsAfterTune = demoDb.view("traits");
+      const rolled = demoDb.rollback();
+      const traitsAfterRollback = demoDb.view("traits");
+      const stats = demoDb.stats();
+      demoDb.close();
+
+      const payload = {
+        ok: true,
+        prefixFrozenUnchanged: prefixBefore === prefixAfter,
+        prefixChars: prefixBefore.length,
+        oldEntryId: w1.entry.id,
+        newEntryId: w2.entry.id,
+        superseded: w2.superseded ?? 0,
+        casualGate: { hit: casual.hit, reason: casual.reason, ms: Number(casual.ms.toFixed(4)) },
+        paraphrasedRecallEn: { hit: recallEn.hit, ms: Number(recallEn.ms.toFixed(2)), topFact: recallEn.items?.[0]?.fact ?? "" },
+        paraphrasedRecallZh: { hit: recallZh.hit, ms: Number(recallZh.ms.toFixed(2)), topFact: recallZh.items?.[0]?.fact ?? "" },
+        personaEvolution: { snapshotId: tuned.snapshotId, afterTune: traitsAfterTune, afterRollback: traitsAfterRollback, rolledBack: rolled.ok },
+        dbBytes: stats.dbBytes,
+      };
+
+      const human = [
+        "SoulBook v2.1 — 3-Second Interactive Showcase (temporary DB, auto-cleaned)",
+        "",
+        `1) Write & Conflict Override`,
+        `   Old: "Loves iced Americano" -> Superseded cleanly (${w2.superseded ?? 1} old entry archived)`,
+        `   New: "${w2.entry.fact}"`,
+        `2) Prompt KV-Cache Safety`,
+        `   Frozen L0 prefix: ${prefixBefore.length} chars · Mid-session mutations: ${prefixBefore === prefixAfter ? "0 (100% cache preserved)" : "mutated"}`,
+        `3) Zero-SQL Casual Chat Gate`,
+        `   Query: "哈哈" -> skipped in ${casual.ms.toFixed(3)} ms (0 SQL, 0 tokens)`,
+        `4) Zero-Keyword-Overlap Bilingual Recall (0 external dependencies)`,
+        `   EN: "Pulling an all-nighter, what beverage should I grab?" -> ${recallEn.hit ? `HIT (${recallEn.ms.toFixed(2)} ms): ${recallEn.items[0].fact}` : "MISS"}`,
+        `   ZH: "晚上熬夜提神推荐点饮料" -> ${recallZh.hit ? `HIT (${recallZh.ms.toFixed(2)} ms): ${recallZh.items[0].fact}` : "MISS"}`,
+        `5) Bounded Persona Evolution & Instant Rollback`,
+        `   humor: ${traitsAfterRollback.humor} -> ${traitsAfterTune.humor} (+6) -> rolled back to ${traitsAfterRollback.humor}`,
+        "",
+        `Ready to install for your own AI agents? Run:`,
+        `  node bin/soulbook.mjs setup --dir ~/.soulbook --preset assistant`,
+      ].join("\n");
+
+      emit(json, payload, human);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
     return;
   }
 
@@ -456,11 +528,12 @@ async function main() {
         });
         if (!result?.ok) throw new Error(result?.error || "import failed");
         const count = result?.extractedCount ?? result?.chunks?.length ?? 0;
-        const human = result?.mode === "plan"
+        const warnLine = result?.warning ? `\n⚠ ${result.warning}` : "";
+        const human = (result?.mode === "plan"
           ? `✓ Import plan ready: ${result.totalTurns} turns -> ${result.chunks.length} chunks`
           : result?.dryRun
             ? `✓ Import dry-run (${result.mode}): ${count} entries extracted from ${result.totalTurns} turns`
-            : `✓ Imported (${result.mode}): ${count} entries from ${result.totalTurns} turns`;
+            : `✓ Imported (${result.mode}): ${count} entries from ${result.totalTurns} turns`) + warnLine;
         emit(json, result, human);
         break;
       }

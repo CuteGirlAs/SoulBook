@@ -56,6 +56,11 @@ const CONCEPT_GROUPS = Object.freeze([
   ["c_ai", /(协议|模型|接口|插件|技能|记忆|向量|检索|数据库|知识库|智能体|ai|llm|agent|mcp|api|rag|sqlite|skill|plugin|wiki|prompt|token)/i],
   ["c_health", /(病|药|锻炼|健身|运动|跑步|减肥|头疼|胃|体检|健康|health|workout|gym|exercise|run|medicine)/i],
   ["c_schedule", /(提醒|日程|计划|待办|会议|任务|闹钟|deadline|todo|remind|meeting|calendar|task)/i],
+  ["c_pet", /(猫|狗|宠物|主子|遛狗|猫粮|狗粮|吸猫|养猫|养狗|pet|cat|dog|puppy|kitten)/i],
+  ["c_travel", /(旅行|旅游|出差|航班|机票|酒店|度假|去玩|景点|city|travel|trip|flight|hotel|vacation)/i],
+  ["c_finance", /(钱|预算|消费|理财|股票|基金|工资|薪资|价格|省钱|买车|买房|money|budget|finance|price|salary|invest)/i],
+  ["c_work", /(工作|上班|公司|职业|岗位|面试|简历|跳槽|行业|加班|团队|work|job|career|company|office|interview|resume)/i],
+  ["c_learning", /(学习|课程|外语|英语|日语|考试|考研|考证|读书|笔记|study|learn|course|exam|book|language)/i],
 ]);
 
 export function expandConcepts(text) {
@@ -243,7 +248,7 @@ export class SoulBookDB {
   }
 
   _ensureConceptIndex() {
-    const row = this.db.prepare("SELECT value FROM meta WHERE key = 'concept_idx_v1'").get();
+    const row = this.db.prepare("SELECT value FROM meta WHERE key = 'concept_idx_v2'").get();
     if (row?.value === "1") return;
     const rows = this.db
       .prepare("SELECT id, title, fact, tags_json, tokens FROM entries WHERE status = 'active'")
@@ -277,7 +282,7 @@ export class SoulBookDB {
       }
     }
     this.db
-      .prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('concept_idx_v1', '1')")
+      .prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('concept_idx_v2', '1')")
       .run();
   }
 

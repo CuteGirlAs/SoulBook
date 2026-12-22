@@ -6,7 +6,7 @@
 
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A522.5.0-339933?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Dependencies](https://img.shields.io/badge/%E5%A4%96%E9%83%A8%E4%BE%9D%E8%B5%96-0-0ea5e9?style=flat-square)](package.json)
-[![Tests](https://img.shields.io/badge/%E8%87%AA%E5%8A%A8%E6%B5%8B%E8%AF%95-14%2F14%20%E9%80%9A%E8%BF%87-10b981?style=flat-square)](test/v2.test.mjs)
+[![Tests](https://img.shields.io/badge/%E8%87%AA%E5%8A%A8%E6%B5%8B%E8%AF%95-15%2F15%20%E9%80%9A%E8%BF%87-10b981?style=flat-square)](test/v2.test.mjs)
 [![MCP](https://img.shields.io/badge/MCP-2024--11--05-8b5cf6?style=flat-square)](src/mcp.mjs)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.1-ec4899?style=flat-square)](openapi.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square)](LICENSE)
@@ -84,10 +84,11 @@ flowchart LR
 把本仓库地址发给 **Claude Code / Cursor / Codex / Antigravity**，对它说一句：
 > “按 `https://github.com/CuteGirlAs/SoulBook` 里的 `INSTALL_FOR_AI.md` 帮我把 SoulBook 部署好并完成体检。”
 
-### 方式二：自己敲 3 行命令
+### 方式二：3 秒试玩或本地一键装好
 ```bash
 git clone https://github.com/CuteGirlAs/SoulBook.git
 cd SoulBook
+node bin/soulbook.mjs demo                               # 3 秒零配置体验（临时库，用完自动清理）
 node bin/soulbook.mjs setup --dir ~/.soulbook --preset assistant
 node bin/soulbook.mjs doctor --dir ~/.soulbook
 ```

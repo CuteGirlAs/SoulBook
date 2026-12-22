@@ -6,7 +6,7 @@
 
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A522.5.0-339933?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-0ea5e9?style=flat-square)](package.json)
-[![Tests](https://img.shields.io/badge/tests-14%2F14%20passing-10b981?style=flat-square)](test/v2.test.mjs)
+[![Tests](https://img.shields.io/badge/tests-15%2F15%20passing-10b981?style=flat-square)](test/v2.test.mjs)
 [![MCP](https://img.shields.io/badge/MCP-2024--11--05-8b5cf6?style=flat-square)](src/mcp.mjs)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.1-ec4899?style=flat-square)](openapi.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square)](LICENSE)
@@ -84,10 +84,11 @@ flowchart LR
 Paste this URL into **Claude Code, Cursor, Codex, or Antigravity** and say:
 > *"Follow `INSTALL_FOR_AI.md` in `https://github.com/CuteGirlAs/SoulBook` to install, configure, and verify SoulBook for me."*
 
-### Option B — Run 3 Commands Yourself
+### Option B — Try in 3 Seconds or Install Locally
 ```bash
 git clone https://github.com/CuteGirlAs/SoulBook.git
 cd SoulBook
+node bin/soulbook.mjs demo                               # 3-second zero-setup showcase (temp DB)
 node bin/soulbook.mjs setup --dir ~/.soulbook --preset assistant
 node bin/soulbook.mjs doctor --dir ~/.soulbook
 ```
@@ -154,6 +155,7 @@ node bin/soulbook.mjs rollback --dir ~/.soulbook
 <summary><b>Click to expand: Full CLI Command Reference</b></summary>
 
 ```bash
+soulbook demo                                   # 3-second zero-setup interactive showcase
 soulbook setup [--dir <path>] [--preset assistant|engineer|companion] [--target auto|claude|cursor|codex|antigravity|all] [--no-hooks]
 soulbook uninstall [--target all|claude|cursor|codex|antigravity] [--dry-run]
 soulbook doctor [--dir <path>] [--json]

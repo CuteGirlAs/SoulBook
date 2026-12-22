@@ -8,7 +8,7 @@ import { importSource } from "./importer.mjs";
 import { learnTopic, fetchPublicUrl } from "./web-learn.mjs";
 
 const PROTOCOL_VERSION = "2024-11-05";
-const SERVER_INFO = { name: "soulbook-mcp", version: "2.0.0" };
+const SERVER_INFO = { name: "soulbook-mcp", version: "2.1.0" };
 
 function resolveBookDir(argv) {
   for (let i = 0; i < argv.length; i++) {

@@ -82,15 +82,15 @@ function wireAntigravityHooks(pluginDir, sessionCmd, recallCmd) {
   fs.mkdirSync(pluginDir, { recursive: true });
   const hooksJson = {
     "soulbook-auto-recall": {
-      SessionStart: [{ type: "command", command: sessionCmd, timeout: 5 }],
-      UserPromptSubmit: [{ type: "command", command: recallCmd, timeout: 5 }],
+      SessionStart: [{ type: "command", command: `${sessionCmd} --format antigravity`, timeout: 5 }],
+      PreInvocation: [{ type: "command", command: `${recallCmd} --format antigravity`, timeout: 5 }],
     },
   };
   const pluginJson = {
     name: "soulbook",
     displayName: "SoulBook Memory Engine",
-    version: "2.0.0",
-    description: "Automatic session prefix & sub-millisecond memory recall backed by portable soulbook.db.",
+    version: "2.1.0",
+    description: "Automatic session prefix, sub-millisecond memory recall & capture hints backed by portable soulbook.db.",
   };
   fs.writeFileSync(path.join(pluginDir, "hooks.json"), JSON.stringify(hooksJson, null, 2) + "\n", "utf8");
   fs.writeFileSync(path.join(pluginDir, "plugin.json"), JSON.stringify(pluginJson, null, 2) + "\n", "utf8");
@@ -400,8 +400,14 @@ export function runSetup({
   };
 
   const hooksConfig = {
-    SessionStart: sessionCmd,
-    UserPromptSubmit: recallCmd,
+    claude: {
+      SessionStart: sessionCmd,
+      UserPromptSubmit: recallCmd,
+    },
+    antigravity: {
+      SessionStart: `${sessionCmd} --format antigravity`,
+      PreInvocation: `${recallCmd} --format antigravity`,
+    },
   };
 
   const doctor = dryRun ? null : runDoctor({ dir: bookDir, homeDir });
