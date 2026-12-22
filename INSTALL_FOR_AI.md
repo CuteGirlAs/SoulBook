@@ -6,14 +6,21 @@
 ## Prerequisites
 - **Node.js >= 22.5.0** (uses built-in `node:sqlite` + FTS5). Verify with `node -v`.
 
+## Before Running Setup (Respect User Preferences)
+Before executing `setup`, honor (or briefly confirm if unspecified) the user's preferences:
+- **Which AI client(s) to wire**: Pass `--target <client>` (e.g., `claude`, `cursor`, `codex`, `antigravity`, or comma-separated `claude,cursor`) if the user only wants specific tool(s) wired, or `--target auto` to wire all detected mainstream clients on the machine.
+- **Database directory**: Default is `~/.soulbook`, or any custom path via `--dir <path>` (e.g., `D:\MySoulBook` or a cloud-synced folder).
+- **Persona preset**: `assistant` (default generic), `engineer` (coding partner), or `companion` (desktop pet).
+
 ## Step 1 — Clone & Run One-Command Setup (Auto-wires Skills + Auto-Recall Hooks)
 ```bash
 git clone https://github.com/CuteGirlAs/SoulBook.git
 cd SoulBook
-node bin/soulbook.mjs setup --dir ~/.soulbook --preset assistant --json
+node bin/soulbook.mjs setup --dir ~/.soulbook --preset assistant --target auto --json
 ```
-- `--preset`: Choose `assistant` (default, generic), `engineer` (coding partner), or `companion` (desktop pet / emotional companion).
-- `--target`: Defaults to `auto` (detects Claude Code, Antigravity, Codex, Cursor on the machine and **automatically installs both `SKILL.md` / `alwaysApply` rules AND guaranteed `SessionStart` / `UserPromptSubmit` auto-recall hooks** so the AI never forgets to consult SoulBook). Pass `--no-hooks` only if the user explicitly asks to skip hooks.
+- By default, `setup` installs **both `SKILL.md` / `alwaysApply` rules AND `SessionStart` / `UserPromptSubmit` auto-recall hooks** so the AI never forgets to consult SoulBook. Pass `--no-hooks` only if the user explicitly asks to disable hooks.
+- **Seamless DB Migration**: If the user later moves `soulbook.db` to a new folder, simply re-run `node bin/soulbook.mjs setup --dir <new-path>` — all skills & hooks update in-place with zero duplicates.
+- **Clean Uninstall**: Run `node bin/soulbook.mjs uninstall [--target <client>|all]` to cleanly remove all SoulBook skills & hooks while preserving unrelated settings and `soulbook.db`.
 - Optional global `soulbook` command: run `npm link` inside `SoulBook/`.
 
 ## Step 2 — Run Self-Diagnostic Verification

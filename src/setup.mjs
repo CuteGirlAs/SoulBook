@@ -52,10 +52,17 @@ function wireClaudeHooks(settingsPath, sessionCmd, recallCmd) {
 
   const ensureEventHook = (eventName, cmd, marker) => {
     const arr = Array.isArray(obj.hooks[eventName]) ? obj.hooks[eventName] : [];
-    const exists = arr.some((group) =>
-      Array.isArray(group?.hooks) && group.hooks.some((h) => String(h?.command || "").includes(marker))
-    );
-    if (!exists) {
+    let updated = false;
+    for (const group of arr) {
+      if (!Array.isArray(group?.hooks)) continue;
+      for (const h of group.hooks) {
+        if (String(h?.command || "").includes(marker)) {
+          h.command = cmd;
+          updated = true;
+        }
+      }
+    }
+    if (!updated) {
       arr.push({
         matcher: "",
         hooks: [{ type: "command", command: cmd }],
@@ -111,6 +118,116 @@ function getClientTargets(homeDir) {
       detectDir: path.join(homeDir, ".cursor"),
       skillFile: path.join(homeDir, ".cursor", "rules", "soulbook.mdc"),
     },
+  };
+}
+
+function unwireClaudeHooks(settingsPath) {
+  if (!fs.existsSync(settingsPath)) return false;
+  let obj;
+  try {
+    obj = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+  } catch {
+    return false;
+  }
+  if (!obj || typeof obj !== "object" || !obj.hooks || typeof obj.hooks !== "object") {
+    return false;
+  }
+  let changed = false;
+  const markers = ["hooks/session-start.mjs", "hooks/prompt-recall.mjs"];
+  for (const eventName of ["SessionStart", "UserPromptSubmit"]) {
+    if (!Array.isArray(obj.hooks[eventName])) continue;
+    const nextGroups = [];
+    for (const group of obj.hooks[eventName]) {
+      if (!Array.isArray(group?.hooks)) {
+        nextGroups.push(group);
+        continue;
+      }
+      const filtered = group.hooks.filter(
+        (h) => !markers.some((m) => String(h?.command || "").includes(m))
+      );
+      if (filtered.length !== group.hooks.length) changed = true;
+      if (filtered.length > 0) {
+        nextGroups.push({ ...group, hooks: filtered });
+      }
+    }
+    if (nextGroups.length > 0) obj.hooks[eventName] = nextGroups;
+    else {
+      delete obj.hooks[eventName];
+      changed = true;
+    }
+  }
+  if (Object.keys(obj.hooks).length === 0) delete obj.hooks;
+  if (changed) {
+    fs.writeFileSync(settingsPath, JSON.stringify(obj, null, 2) + "\n", "utf8");
+  }
+  return changed;
+}
+
+function removeFileAndEmptyParent(filePath, stopDirName) {
+  if (!fs.existsSync(filePath)) return false;
+  fs.rmSync(filePath, { force: true });
+  const parent = path.dirname(filePath);
+  if (path.basename(parent) === stopDirName) {
+    try {
+      if (fs.readdirSync(parent).length === 0) fs.rmdirSync(parent);
+    } catch {
+      /* ignore */
+    }
+  }
+  return true;
+}
+
+export function runUninstall({
+  target = "all",
+  dryRun = false,
+  homeDir = os.homedir(),
+} = {}) {
+  const allTargets = getClientTargets(homeDir);
+  const selectedKeys = [];
+  if (target === "all" || target === "auto") {
+    selectedKeys.push(...Object.keys(allTargets));
+  } else {
+    for (const part of String(target).split(",").map((s) => s.trim().toLowerCase()).filter(Boolean)) {
+      if (!allTargets[part]) {
+        throw new Error(`Unknown target "${part}". Available: all, auto, ${Object.keys(allTargets).join(", ")}`);
+      }
+      selectedKeys.push(part);
+    }
+  }
+
+  const removed = [];
+  for (const key of selectedKeys) {
+    const t = allTargets[key];
+    if (fs.existsSync(t.skillFile)) {
+      if (!dryRun) removeFileAndEmptyParent(t.skillFile, "soulbook");
+      removed.push({ client: key, kind: "skill", path: t.skillFile, dryRun });
+    }
+    if (key === "claude") {
+      const settingsFile = path.join(homeDir, ".claude", "settings.json");
+      if (fs.existsSync(settingsFile)) {
+        if (dryRun) {
+          const raw = fs.readFileSync(settingsFile, "utf8");
+          if (raw.includes("hooks/session-start.mjs") || raw.includes("hooks/prompt-recall.mjs")) {
+            removed.push({ client: key, kind: "hooks", path: settingsFile, dryRun });
+          }
+        } else if (unwireClaudeHooks(settingsFile)) {
+          removed.push({ client: key, kind: "hooks", path: settingsFile, dryRun });
+        }
+      }
+    } else if (key === "antigravity") {
+      const pluginDir = path.join(homeDir, ".gemini", "config", "plugins", "soulbook");
+      if (fs.existsSync(pluginDir)) {
+        if (!dryRun) fs.rmSync(pluginDir, { recursive: true, force: true });
+        removed.push({ client: key, kind: "hooks", path: pluginDir, dryRun });
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    dryRun,
+    removed,
+    note: "User database files (soulbook.db) are never deleted by uninstall.",
   };
 }
 

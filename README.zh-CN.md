@@ -146,7 +146,8 @@ node bin/soulbook.mjs route "宠物毛孩子叫啥" --dir ~/.soulbook --hybrid
 <summary><b>点击展开：完整 CLI 命令速查表</b></summary>
 
 ```bash
-soulbook setup [--dir <path>] [--preset assistant|engineer|companion] [--target auto|claude|cursor|codex|antigravity|all]
+soulbook setup [--dir <path>] [--preset assistant|engineer|companion] [--target auto|claude|cursor|codex|antigravity|all] [--no-hooks]
+soulbook uninstall [--target all|claude|cursor|codex|antigravity] [--dry-run]
 soulbook doctor [--dir <path>] [--json]
 soulbook init [--dir <path>] [--preset assistant|engineer|companion]
 soulbook preset [assistant|engineer|companion]

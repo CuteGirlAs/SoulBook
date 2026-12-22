@@ -347,36 +347,62 @@ async function main() {
       console.log('PASS T11: pluggable persona presets (assistant/engineer/companion/custom + rollback)');
     }
 
-    // T12: Zero-Friction Setup, Doctor, Bin Guard & Auto-Recall Hooks
+    // T12: Zero-Friction Setup, Migration Path Refresh, Clean Uninstall, Doctor & Auto-Recall Hooks
     {
       const fakeHome = freshDir('t12-home');
       fs.mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
       fs.mkdirSync(path.join(fakeHome, '.cursor'), { recursive: true });
-      const bookDir = path.join(fakeHome, 'my-soulbook');
+      fs.mkdirSync(path.join(fakeHome, '.gemini', 'config'), { recursive: true });
+      // Pre-populate unrelated Claude settings & hook to ensure setup/uninstall NEVER clobber them
+      const claudeSettingsPath = path.join(fakeHome, '.claude', 'settings.json');
+      fs.writeFileSync(
+        claudeSettingsPath,
+        JSON.stringify({
+          theme: 'dark',
+          hooks: {
+            UserPromptSubmit: [{ matcher: '', hooks: [{ type: 'command', command: 'echo my-other-hook' }] }],
+          },
+        }, null, 2),
+        'utf8'
+      );
 
-      const rSetup = await runCli(['setup', '--dir', bookDir, '--home', fakeHome, '--preset', 'engineer', '--json']);
+      const bookDir = path.join(fakeHome, 'my-soulbook');
+      const movedBookDir = path.join(fakeHome, 'moved-soulbook');
+
+      // 12a. Selective install: ONLY claude & cursor (antigravity intentionally excluded!)
+      const rSetup = await runCli(['setup', '--dir', bookDir, '--target', 'claude,cursor', '--home', fakeHome, '--preset', 'engineer', '--json']);
       assert.equal(rSetup.code, 0, rSetup.stderr);
       const setupData = JSON.parse(rSetup.stdout);
       assert.equal(setupData.ok, true);
       assert.equal(setupData.db.preset, 'engineer');
-      assert.equal(setupData.installed.length, 2, 'must auto-wire detected claude & cursor clients');
+      assert.equal(setupData.installed.length, 2, 'selective --target claude,cursor must only wire 2 clients');
+      assert.ok(!fs.existsSync(path.join(fakeHome, '.gemini', 'config', 'skills', 'soulbook', 'SKILL.md')), 'unselected client must not be touched');
       assert.equal(setupData.hooksInstalled.length, 2, 'must auto-wire hooks by default for claude & cursor');
       assert.ok(fs.existsSync(path.join(fakeHome, '.claude', 'skills', 'soulbook', 'SKILL.md')));
-      const claudeSettings = JSON.parse(fs.readFileSync(path.join(fakeHome, '.claude', 'settings.json'), 'utf8'));
+      const claudeSettings = JSON.parse(fs.readFileSync(claudeSettingsPath, 'utf8'));
+      assert.equal(claudeSettings.theme, 'dark', 'existing user settings must be preserved');
       assert.equal(claudeSettings.hooks.SessionStart.length, 1);
-      assert.equal(claudeSettings.hooks.UserPromptSubmit.length, 1);
+      assert.equal(claudeSettings.hooks.UserPromptSubmit.length, 2, 'existing user hook + SoulBook hook must coexist');
       const cursorMdc = fs.readFileSync(path.join(fakeHome, '.cursor', 'rules', 'soulbook.mdc'), 'utf8');
       assert.ok(cursorMdc.includes('alwaysApply: true'), 'cursor rule must set alwaysApply: true');
-      // Idempotency: running setup twice must NOT duplicate hooks
-      await runCli(['setup', '--dir', bookDir, '--home', fakeHome, '--json']);
-      const claudeSettings2 = JSON.parse(fs.readFileSync(path.join(fakeHome, '.claude', 'settings.json'), 'utf8'));
-      assert.equal(claudeSettings2.hooks.UserPromptSubmit.length, 1, 'setup must not duplicate hooks on re-run');
+
+      // 12b. Seamless migration: re-run setup with movedBookDir -> updates paths in-place with ZERO duplicates!
+      const rMove = await runCli(['setup', '--dir', movedBookDir, '--target', 'claude,cursor,antigravity', '--home', fakeHome, '--json']);
+      assert.equal(rMove.code, 0, rMove.stderr);
+      const claudeSettings2 = JSON.parse(fs.readFileSync(claudeSettingsPath, 'utf8'));
+      assert.equal(claudeSettings2.hooks.SessionStart.length, 1, 'setup must not duplicate SessionStart hook on migration');
+      assert.equal(claudeSettings2.hooks.UserPromptSubmit.length, 2, 'setup must not duplicate UserPromptSubmit hook on migration');
+      assert.ok(
+        claudeSettings2.hooks.SessionStart[0].hooks[0].command.includes('moved-soulbook'),
+        'Claude hook path must refresh in-place to moved-soulbook'
+      );
+      assert.ok(fs.existsSync(path.join(fakeHome, '.gemini', 'config', 'plugins', 'soulbook', 'hooks.json')));
 
       const rDoc = await runCli(['doctor', '--dir', bookDir, '--home', fakeHome, '--json']);
       assert.equal(rDoc.code, 0, rDoc.stderr);
       assert.equal(JSON.parse(rDoc.stdout).ok, true);
 
-      // Seed a memory and test SessionStart + UserPromptSubmit auto-hooks
+      // 12c. Seed a memory and test SessionStart + UserPromptSubmit auto-hooks
       const db = new SoulBookDB(bookDir).open();
       db.write({ chapter: '02-prefs', title: '饮品', fact: '戒了咖啡，现在只喝乌龙茶', tags: ['饮品'] });
       db.close();
@@ -403,7 +429,23 @@ async function main() {
       assert.equal(hHit.code, 0);
       assert.ok(hHit.stdout.includes('乌龙茶'), `prompt-recall hook must hit paraphrased query: ${hHit.stdout}`);
 
-      console.log('PASS T12: setup, doctor, and SessionStart/UserPromptSubmit auto-recall hooks');
+      // 12d. Clean uninstall: removes SoulBook skills & hooks while preserving unrelated settings/hooks AND soulbook.db!
+      const rUn = await runCli(['uninstall', '--target', 'all', '--home', fakeHome, '--json']);
+      assert.equal(rUn.code, 0, rUn.stderr);
+      const unData = JSON.parse(rUn.stdout);
+      assert.equal(unData.ok, true);
+      assert.ok(unData.removed.length >= 5, `expected skills+hooks removed, got ${unData.removed.length}`);
+      assert.ok(!fs.existsSync(path.join(fakeHome, '.claude', 'skills', 'soulbook', 'SKILL.md')));
+      assert.ok(!fs.existsSync(path.join(fakeHome, '.cursor', 'rules', 'soulbook.mdc')));
+      assert.ok(!fs.existsSync(path.join(fakeHome, '.gemini', 'config', 'plugins', 'soulbook')));
+      const claudeAfter = JSON.parse(fs.readFileSync(claudeSettingsPath, 'utf8'));
+      assert.equal(claudeAfter.theme, 'dark', 'uninstall must keep unrelated settings');
+      assert.equal(claudeAfter.hooks.SessionStart, undefined, 'SoulBook SessionStart hook must be removed');
+      assert.equal(claudeAfter.hooks.UserPromptSubmit.length, 1, 'unrelated user hook must survive uninstall');
+      assert.equal(claudeAfter.hooks.UserPromptSubmit[0].hooks[0].command, 'echo my-other-hook');
+      assert.ok(fs.existsSync(path.join(bookDir, 'soulbook.db')), 'uninstall must NEVER delete soulbook.db');
+
+      console.log('PASS T12: selective setup, migration refresh, clean uninstall, doctor & auto-recall hooks');
     }
 
     // T13: Adversarial Edge Cases, Strict Flag Validation, CRUD Forget, Custom Chapters & Multi-Process Concurrency

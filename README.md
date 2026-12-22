@@ -154,7 +154,8 @@ node bin/soulbook.mjs rollback --dir ~/.soulbook
 <summary><b>Click to expand: Full CLI Command Reference</b></summary>
 
 ```bash
-soulbook setup [--dir <path>] [--preset assistant|engineer|companion] [--target auto|claude|cursor|codex|antigravity|all]
+soulbook setup [--dir <path>] [--preset assistant|engineer|companion] [--target auto|claude|cursor|codex|antigravity|all] [--no-hooks]
+soulbook uninstall [--target all|claude|cursor|codex|antigravity] [--dry-run]
 soulbook doctor [--dir <path>] [--json]
 soulbook init [--dir <path>] [--preset assistant|engineer|companion]
 soulbook preset [assistant|engineer|companion]

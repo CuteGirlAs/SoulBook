@@ -6,7 +6,7 @@ import { SoulBookDB } from "./db.mjs";
 import { importSource } from "./importer.mjs";
 import { learnTopic, fetchPublicUrl } from "./web-learn.mjs";
 import { startServer } from "./server.mjs";
-import { runSetup, runDoctor } from "./setup.mjs";
+import { runSetup, runDoctor, runUninstall } from "./setup.mjs";
 
 const VERSION = "2.0.0";
 const BOOLEAN_FLAGS = new Set([
@@ -162,7 +162,8 @@ Commands:
   ingest [--stdin] [--file <json>]              Commit JSON entries transactionally
   export [--format json|md] [--out <file>]
   learn <query> [--url <u>]... [--scope auto|cn|global]
-  setup [--target auto|claude|cursor|codex|antigravity] [--dir <path>] [--preset <p>]
+  setup [--target auto|claude|cursor|codex|antigravity] [--dir <path>] [--preset <p>] [--no-hooks]
+  uninstall [--target all|claude|cursor|codex|antigravity] [--dry-run]
   doctor                                        Run full environment & DB self-check
   migrate-v1 <v1StateJsonPath>                  Import v1 state.json
   serve [--port 3847] [--host 127.0.0.1] [--token <t>]
@@ -230,6 +231,21 @@ async function main() {
       `  Skills wired: ${res.installed.length ? res.installed.map((i) => `${i.name} -> ${i.skillFile}`).join("; ") : "(none auto-detected; pass --target claude|cursor|codex|antigravity|all)"}`,
       `  Auto-Hooks wired: ${res.hooksInstalled?.length ? res.hooksInstalled.map((h) => `${h.name} -> ${h.file}`).join("; ") : "(none / --no-hooks)"}`,
       `  MCP snippet: ${JSON.stringify(res.mcpConfig)}`,
+    ];
+    emit(json, res, lines.join("\n"));
+    return;
+  }
+
+  if (cmd === "uninstall") {
+    const res = runUninstall({
+      target: typeof flags.target === "string" ? flags.target : "all",
+      dryRun: Boolean(flags["dry-run"]),
+      homeDir: typeof flags.home === "string" ? flags.home : undefined,
+    });
+    const lines = [
+      `✓ SoulBook uninstall ${res.dryRun ? "(dry-run) " : ""}complete`,
+      `  Removed: ${res.removed.length ? res.removed.map((r) => `${r.client}:${r.kind} (${r.path})`).join("; ") : "(nothing installed)"}`,
+      `  Note: ${res.note}`,
     ];
     emit(json, res, lines.join("\n"));
     return;

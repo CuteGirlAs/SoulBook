@@ -10,7 +10,8 @@ SoulBook stores any AI agent's entire memory, learned knowledge, and evolving pe
 ## Core CLI Commands (All support `--json` and `--dir <path>`)
 
 ```bash
-soulbook setup [--dir <path>] [--preset assistant|engineer|companion]  # Auto-wire AI clients + init DB
+soulbook setup [--dir <path>] [--preset assistant|engineer|companion] [--target auto|claude|cursor|codex|antigravity] # Wire skills + auto-hooks
+soulbook uninstall [--target all|claude|cursor|codex|antigravity]      # Cleanly remove skills/hooks (keeps soulbook.db)
 soulbook doctor [--dir <path>] [--json]                                # Verify Node, SQLite+FTS5, prefix & clients
 soulbook init [--dir <path>] [--preset assistant|engineer|companion]   # Initialize soulbook.db
 soulbook preset [assistant|engineer|companion]                         # Show or switch persona preset
