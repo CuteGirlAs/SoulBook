@@ -58,17 +58,23 @@ async function main() {
       const dir = freshDir('t2');
       const db = new SoulBookDB(dir).open();
       db.write({ chapter: '02-prefs', title: '饮品', fact: '爸爸喜欢喝无糖乌龙茶', tags: ['乌龙茶', '饮品'] });
-      const t0 = performance.now();
+      // Warm up 1 call to avoid cold V8 JIT / shared CI runner scheduling spikes, then average 50 runs
       const c1 = db.route('哈哈');
-      const ms = performance.now() - t0;
       assert.equal(c1.hit, false);
       assert.equal(c1.reason, 'casual');
-      assert.ok(ms < 5, `casual gate too slow: ${ms}ms`);
+      const N = 50;
+      const t0 = performance.now();
+      for (let i = 0; i < N; i++) {
+        const c = db.route('哈哈');
+        assert.equal(c.reason, 'casual');
+      }
+      const avgMs = (performance.now() - t0) / N;
+      assert.ok(avgMs < 2, `casual gate avg too slow: ${avgMs}ms`);
       const h1 = db.route('乌龙茶');
       assert.equal(h1.hit, true);
       assert.ok(JSON.stringify(h1.items).includes('乌龙茶'));
       db.close();
-      console.log(`PASS T2: casual gate (${ms.toFixed(2)}ms) & FTS5 hit (${h1.ms}ms)`);
+      console.log(`PASS T2: casual gate (${avgMs.toFixed(4)}ms avg) & FTS5 hit (${h1.ms.toFixed(2)}ms)`);
     }
 
     // T3: Conflict Override & Bounded Evolution + Rollback
