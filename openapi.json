@@ -1,0 +1,60 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "SoulBook Local Engine API",
+    "version": "2.0.0",
+    "description": "Standard local HTTP/JSON interface for SoulBook SQLite+FTS5 memory, bilingual concept recall, pluggable persona presets & bounded evolution, dreaming/forgetting, and universal chat import."
+  },
+  "servers": [{ "url": "http://127.0.0.1:3847" }],
+  "paths": {
+    "/v1/health": {
+      "get": { "summary": "Engine health, schema version, active preset, and database stats" }
+    },
+    "/v1/openapi.json": {
+      "get": { "summary": "Return this OpenAPI 3.1 specification" }
+    },
+    "/v1/prefix": {
+      "get": { "summary": "Get frozen L0 session prefix (cache-safe)" },
+      "post": { "summary": "Explicitly refresh frozen L0 prefix at session boundary" }
+    },
+    "/v1/route": {
+      "post": { "summary": "Zero-SQL casual gate + FTS5, concept-bridge & optional hybrid vector recall" }
+    },
+    "/v1/embed": {
+      "post": { "summary": "Index optional semantic embeddings via local Ollama or OpenAI-compatible API" }
+    },
+    "/v1/entries": {
+      "get": { "summary": "List active memory entries with IDs (filterable by chapter/level/limit)" },
+      "post": { "summary": "Write, reinforce, or conflict-override a memory entry" }
+    },
+    "/v1/entries/{id}": {
+      "delete": { "summary": "Archive (or hard-delete with ?hard=true) a specific memory entry by ID" }
+    },
+    "/v1/preset": {
+      "get": { "summary": "Get current persona preset (assistant/engineer/companion) and available presets" },
+      "post": { "summary": "Switch persona preset (auto-creates rollback snapshot)" }
+    },
+    "/v1/traits": {
+      "get": { "summary": "Read current personality dimensions and snapshot history" },
+      "patch": { "summary": "Bounded personality evolution (±8 clamp + optional allowCustom + auto snapshot)" }
+    },
+    "/v1/rollback": {
+      "post": { "summary": "Restore personality state from latest or specified snapshotId" }
+    },
+    "/v1/dream": {
+      "post": { "summary": "Run memory consolidation, deduplication, and stale L1 decay" }
+    },
+    "/v1/import": {
+      "post": { "summary": "Parse and import ChatGPT/Claude/WeChat/JSONL/TXT logs" }
+    },
+    "/v1/ingest": {
+      "post": { "summary": "Bulk transactional ingest of distilled structured entries" }
+    },
+    "/v1/learn": {
+      "post": { "summary": "On-demand zero-key web lookup (domestic + global) or public URL fetch" }
+    },
+    "/v1/export": {
+      "get": { "summary": "Export database as portable JSON or human-readable Markdown (?format=json|md)" }
+    }
+  }
+}

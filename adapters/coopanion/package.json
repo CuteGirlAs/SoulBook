@@ -1,0 +1,30 @@
+{
+  "name": "cortico-world-soulbook",
+  "version": "2.0.0",
+  "type": "module",
+  "description": "Coopanion (Cortico World API 6) thin adapter for SoulBook universal SQLite+FTS5 memory engine.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "cortico": {
+    "kind": "world",
+    "api": 6,
+    "displayName": "专属记忆之书 SoulBook",
+    "locales": {
+      "zh": {
+        "displayName": "专属记忆之书 SoulBook",
+        "description": "SQLite+FTS5 亚毫秒单文件记忆库 + 概念召回 + 活体性格演化 + 国内外联网自学 + 通用聊天记录导入（缓存冻结极省 Token）。"
+      },
+      "en": {
+        "displayName": "SoulBook Memory Engine",
+        "description": "Zero-dependency SQLite+FTS5 memory engine, concept recall, bounded personality evolution, universal chat importer, and cache-frozen L0 prefix."
+      }
+    },
+    "tags": ["memory", "persona", "knowledge", "sqlite", "local"]
+  }
+}

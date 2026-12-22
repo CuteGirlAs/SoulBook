@@ -1,0 +1,59 @@
+{
+  "name": "soulbook-ai",
+  "version": "2.0.0",
+  "type": "module",
+  "description": "SoulBook: Zero-dependency, portable single-file SQLite+FTS5 memory, concept recall, pluggable evolving personality & universal chat-import engine (CLI / Skill / MCP / OpenAPI / Hooks) for any AI agent.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "main": "./src/db.mjs",
+  "exports": {
+    ".": "./src/db.mjs",
+    "./db": "./src/db.mjs",
+    "./importer": "./src/importer.mjs",
+    "./learn": "./src/web-learn.mjs",
+    "./server": "./src/server.mjs",
+    "./mcp": "./src/mcp.mjs",
+    "./setup": "./src/setup.mjs",
+    "./embedder": "./src/embedder.mjs",
+    "./coopanion": "./src/coopanion.mjs"
+  },
+  "bin": {
+    "soulbook": "./bin/soulbook.mjs",
+    "soulbook-mcp": "./bin/soulbook-mcp.mjs"
+  },
+  "keywords": [
+    "ai-memory",
+    "agent-skill",
+    "cli",
+    "sqlite",
+    "fts5",
+    "mcp",
+    "openapi",
+    "kv-cache",
+    "persona",
+    "chat-importer",
+    "hooks"
+  ],
+  "scripts": {
+    "test": "node test/v2.test.mjs",
+    "bench": "node test/bench.mjs",
+    "doctor": "node bin/soulbook.mjs doctor",
+    "setup": "node bin/soulbook.mjs setup"
+  },
+  "files": [
+    "bin",
+    "src",
+    "hooks",
+    "adapters",
+    "SKILL.md",
+    "SPEC.md",
+    "INSTALL_FOR_AI.md",
+    "openapi.json",
+    "ENV_PROMPT.md",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ]
+}

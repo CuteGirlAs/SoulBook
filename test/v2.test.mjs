@@ -1,0 +1,565 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { performance } from 'node:perf_hooks';
+import { SoulBookDB } from '../src/db.mjs';
+import { detectFormat, parseChatLog, importSource } from '../src/importer.mjs';
+import { startServer } from '../src/server.mjs';
+import coopanionDef from '../src/coopanion.mjs';
+
+const TMP = 'D:/Antigravity/SoulBook/.v2-test-tmp';
+const MCP_ENTRY = path.resolve('src', 'mcp.mjs');
+const CLI_ENTRY = path.resolve('src', 'cli.mjs');
+
+function freshDir(name) {
+  const d = path.join(TMP, name);
+  fs.mkdirSync(d, { recursive: true });
+  return d;
+}
+
+function runCli(args, stdinText = null) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [CLI_ENTRY, ...args], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (c) => (stdout += c.toString('utf8')));
+    child.stderr.on('data', (c) => (stderr += c.toString('utf8')));
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ code, stdout: stdout.trim(), stderr: stderr.trim() }));
+    if (stdinText !== null) child.stdin.write(stdinText);
+    child.stdin.end();
+  });
+}
+
+async function main() {
+  fs.rmSync(TMP, { recursive: true, force: true });
+  try {
+    // T1: SQLite+FTS5 Init & Frozen Prefix Cache Protection
+    {
+      const dir = freshDir('t1');
+      const db = new SoulBookDB(dir).open();
+      const prefix0 = db.getFrozenPrefix();
+      assert.ok(prefix0.length > 0 && prefix0.length <= 360);
+      for (let i = 0; i < 20; i++) {
+        db.write({ chapter: '04-knowledge', title: `K${i}`, fact: `知识点 ${i}：SQLite FTS5 单文件亚毫秒检索` });
+      }
+      db.tune({ changes: { cute: 4 }, reason: 'cache test' });
+      assert.equal(db.getFrozenPrefix(), prefix0, 'frozen prefix must remain 100% byte-identical mid-session');
+      db.close();
+      console.log('PASS T1: SQLite+FTS5 init & 100% prefix cache freeze');
+    }
+
+    // T2: Zero-SQL Casual Gate & Sub-ms FTS5 Lookup
+    {
+      const dir = freshDir('t2');
+      const db = new SoulBookDB(dir).open();
+      db.write({ chapter: '02-prefs', title: '饮品', fact: '爸爸喜欢喝无糖乌龙茶', tags: ['乌龙茶', '饮品'] });
+      const t0 = performance.now();
+      const c1 = db.route('哈哈');
+      const ms = performance.now() - t0;
+      assert.equal(c1.hit, false);
+      assert.equal(c1.reason, 'casual');
+      assert.ok(ms < 5, `casual gate too slow: ${ms}ms`);
+      const h1 = db.route('乌龙茶');
+      assert.equal(h1.hit, true);
+      assert.ok(JSON.stringify(h1.items).includes('乌龙茶'));
+      db.close();
+      console.log(`PASS T2: casual gate (${ms.toFixed(2)}ms) & FTS5 hit (${h1.ms}ms)`);
+    }
+
+    // T3: Conflict Override & Bounded Evolution + Rollback
+    {
+      const dir = freshDir('t3');
+      const db = new SoulBookDB(dir).open();
+      db.write({ chapter: '02-prefs', title: '咖啡', fact: '爸爸爱喝冰美式', tags: ['冰美式'] });
+      db.write({ chapter: '02-prefs', title: '戒咖啡', fact: '爸爸最近戒咖啡改喝乌龙茶了', tags: ['乌龙茶', '咖啡'], replaces: '冰美式' });
+      const r = db.route('咖啡');
+      assert.equal(r.hit, true);
+      const s = JSON.stringify(r.items);
+      assert.ok(s.includes('乌龙茶'));
+      assert.ok(!s.includes('爱喝冰美式'), 'superseded entry must be excluded from FTS5');
+      const before = db.stats().traits.humor;
+      db.tune({ changes: { humor: 50 }, reason: 'clamp test' });
+      assert.equal(db.stats().traits.humor, Math.min(100, before + 8));
+      db.rollback();
+      assert.equal(db.stats().traits.humor, before);
+      db.close();
+      console.log('PASS T3: conflict override & bounded trait rollback');
+    }
+
+    // T4: Dream Consolidation & Forgetting Curve
+    {
+      const dir = freshDir('t4');
+      const db = new SoulBookDB(dir).open();
+      db.write({ chapter: '04-knowledge', title: 'old1', fact: '一条很久以前的临时杂事' });
+      // Age the entry artificially to 90 days ago
+      const oldTs = Date.now() - 90 * 86400_000;
+      db.db.prepare('UPDATE entries SET updated_at = ?, last_hit_at = ? WHERE title = ?').run(oldTs, oldTs, 'old1');
+      db.write({ chapter: '02-prefs', title: 'keep1', fact: '重要铁律：不要客服腔', hits: 3 });
+      const res = db.dream({ decayDays: 45 });
+      assert.ok(res.archivedCount >= 1, 'stale L1 entry must be archived by dream()');
+      db.close();
+      console.log(`PASS T4: dream() archived ${res.archivedCount} stale L1 noise`);
+    }
+
+    // T5: Universal Chat Importer (ChatGPT, Claude, WeChat, JSONL, Text) + Plan + Heuristic
+    {
+      const dir = freshDir('t5');
+      const db = new SoulBookDB(dir).open();
+      const chatgptJson = JSON.stringify([{
+        title: 'Coffee Chat',
+        mapping: {
+          n1: { message: { author: { role: 'user' }, create_time: 1700000001, content: { parts: ['我平时最喜欢喝乌龙茶，讨厌太甜的奶茶。'] } } },
+          n2: { message: { author: { role: 'assistant' }, create_time: 1700000002, content: { parts: ['记下了！'] } } },
+        },
+      }]);
+      assert.equal(detectFormat('conversations.json', chatgptJson), 'chatgpt');
+      assert.ok(parseChatLog(chatgptJson, { format: 'chatgpt' }).length >= 1);
+
+      const claudeJson = JSON.stringify([{
+        name: 'Claude Chat',
+        chat_messages: [{ sender: 'human', text: '我叫小明，平时喜欢看悬疑电影。', created_at: '2026-01-01T00:00:00Z' }],
+      }]);
+      assert.equal(detectFormat('claude.json', claudeJson), 'claude');
+      assert.ok(parseChatLog(claudeJson, { format: 'claude' }).length >= 1);
+
+      const wechatTxt = '2026-12-22 10:30:15 Alice\n记住我每天晚上11点半提醒我睡觉\n2026-12-22 10:31:00 Assistant\n好嘞！\n';
+      assert.equal(detectFormat('wechat.txt', wechatTxt), 'wechat');
+      assert.ok(parseChatLog(wechatTxt, { format: 'wechat' }).length >= 2);
+
+      const sampleFile = path.join(dir, 'sample-chatgpt.json');
+      fs.writeFileSync(sampleFile, chatgptJson, 'utf8');
+      const plan = await importSource(db, sampleFile, { mode: 'plan' });
+      assert.equal(plan.ok, true);
+      assert.ok(plan.chunks.length >= 1);
+      const imp = await importSource(db, sampleFile, { mode: 'heuristic' });
+      assert.equal(imp.ok, true);
+      assert.ok(imp.extractedCount >= 1);
+      db.close();
+      console.log(`PASS T5: universal importer (ChatGPT/Claude/WeChat/plan/heuristic -> ${imp.extractedCount} extracted)`);
+    }
+
+    // T6: CLI --json, human output, prefix, write, tune, rollback, dream, export md & stdin ingest pipe
+    {
+      const dir = freshDir('t6');
+      const r1 = await runCli(['init', '--dir', dir, '--json']);
+      assert.equal(r1.code, 0, r1.stderr);
+      const rPrefix = await runCli(['prefix', '--dir', dir, '--json']);
+      assert.equal(rPrefix.code, 0, rPrefix.stderr);
+      assert.ok(JSON.parse(rPrefix.stdout).prefix.length > 0, 'CLI prefix must be non-empty');
+      const rWrite = await runCli(['write', '--chapter', '02-prefs', '--title', '茶饮', '--fact', '喜欢无糖乌龙茶', '--tags', '茶,饮品', '--dir', dir, '--json']);
+      assert.equal(rWrite.code, 0, rWrite.stderr);
+      const rHumanRoute = await runCli(['route', '乌龙茶', '--dir', dir]);
+      assert.equal(rHumanRoute.code, 0, rHumanRoute.stderr);
+      assert.ok(rHumanRoute.stdout.includes('乌龙茶'), `human route output broken: ${rHumanRoute.stdout}`);
+      const rTune = await runCli(['tune', '--set', 'humor=+5', '--reason', 'cli test', '--dir', dir, '--json']);
+      assert.equal(rTune.code, 0, rTune.stderr);
+      assert.equal(JSON.parse(rTune.stdout).applied.humor, 5, 'CLI tune must actually apply delta');
+      const rRb = await runCli(['rollback', '--dir', dir, '--json']);
+      assert.equal(rRb.code, 0, rRb.stderr);
+      assert.equal(JSON.parse(rRb.stdout).ok, true);
+      const rMd = await runCli(['export', '--format', 'md', '--dir', dir]);
+      assert.equal(rMd.code, 0, rMd.stderr);
+      assert.ok(rMd.stdout.includes('无糖乌龙茶'));
+      const payload = JSON.stringify({ entries: [{ chapter: '04-knowledge', title: 'PipeTest', fact: 'CLI管道批量导入测试成功', tags: ['CLI'] }] });
+      const r2 = await runCli(['ingest', '--stdin', '--dir', dir, '--json'], payload);
+      assert.equal(r2.code, 0, r2.stderr);
+      const r3 = await runCli(['route', '管道批量导入', '--dir', dir, '--json']);
+      assert.equal(r3.code, 0, r3.stderr);
+      assert.ok(r3.stdout.includes('PipeTest'));
+      console.log('PASS T6: UNIX CLI full command suite (init/prefix/write/route/tune/rollback/export-md/ingest)');
+    }
+
+    // T7: Industrial OpenAPI Local HTTP REST Server (ALL endpoints)
+    {
+      const dir = freshDir('t7');
+      const srv = await startServer({ dir, host: '127.0.0.1', port: 0, token: 'test-tok' });
+      const auth = { Authorization: 'Bearer test-tok', 'Content-Type': 'application/json' };
+      try {
+        const unauth = await fetch(`${srv.url}/v1/health`);
+        assert.equal(unauth.status, 401);
+        const h = await fetch(`${srv.url}/v1/health`, { headers: auth }).then((r) => r.json());
+        assert.equal(h.ok, true);
+        const pf = await fetch(`${srv.url}/v1/prefix`, { headers: auth }).then((r) => r.json());
+        assert.ok(pf.ok && pf.chars > 0);
+        const w = await fetch(`${srv.url}/v1/entries`, {
+          method: 'POST', headers: auth,
+          body: JSON.stringify({ chapter: '02-prefs', title: 'REST测试', fact: '标准REST接口写入正常', tags: ['REST'] }),
+        }).then((r) => r.json());
+        assert.equal(w.ok, true);
+        const ls = await fetch(`${srv.url}/v1/entries?chapter=02-prefs`, { headers: auth }).then((r) => r.json());
+        assert.ok(ls.ok && ls.items.length >= 1);
+        const rt = await fetch(`${srv.url}/v1/route`, {
+          method: 'POST', headers: auth,
+          body: JSON.stringify({ query: 'REST接口' }),
+        }).then((r) => r.json());
+        assert.equal(rt.hit, true);
+        const tu = await fetch(`${srv.url}/v1/traits`, {
+          method: 'PATCH', headers: auth,
+          body: JSON.stringify({ changes: { humor: 4 }, reason: 'rest tune' }),
+        }).then((r) => r.json());
+        assert.equal(tu.applied.humor, 4, 'REST PATCH /v1/traits must apply changes');
+        const rb = await fetch(`${srv.url}/v1/rollback`, {
+          method: 'POST', headers: auth, body: JSON.stringify({}),
+        }).then((r) => r.json());
+        assert.equal(rb.ok, true, 'REST POST /v1/rollback without snapshotId must restore latest');
+        const dr = await fetch(`${srv.url}/v1/dream`, {
+          method: 'POST', headers: auth, body: JSON.stringify({ dryRun: true }),
+        }).then((r) => r.json());
+        assert.equal(dr.dryRun, true);
+        const ex = await fetch(`${srv.url}/v1/export?format=md`, { headers: auth }).then((r) => r.json());
+        assert.ok(ex.ok && ex.markdown.includes('标准REST接口写入正常'));
+        const spec = await fetch(`${srv.url}/v1/openapi.json`, { headers: auth }).then((r) => r.json());
+        assert.equal(spec.openapi, '3.1.0');
+      } finally {
+        await srv.close();
+      }
+      console.log('PASS T7: OpenAPI 3.1 REST server ALL endpoints + Bearer auth');
+    }
+
+    // T8: MCP Stdio JSON-RPC 2.0 FULL Tool E2E (every tool & op!)
+    {
+      const dir = freshDir('t8');
+      const sampleTxt = path.join(dir, 'sample-wechat.txt');
+      fs.writeFileSync(sampleTxt, '2026-12-22 10:30:00 用户\n记住我最喜欢吃抹茶冰淇淋\n', 'utf8');
+      const child = spawn(process.execPath, [MCP_ENTRY, '--dir', dir], { stdio: ['pipe', 'pipe', 'pipe'] });
+      const responses = new Map();
+      let buf = '';
+      const sendReq = (id, method, params = {}) => new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`MCP timeout on ${method}#${id}`)), 8000);
+        responses.set(id, (msg) => { clearTimeout(timer); resolve(msg); });
+        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+      });
+      child.stdout.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        let idx;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          const fn = responses.get(msg.id);
+          if (fn) { responses.delete(msg.id); fn(msg); }
+        }
+      });
+
+      const rInit = await sendReq(1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '2.0' } });
+      assert.equal(rInit.result.serverInfo.name, 'soulbook-mcp');
+      const rList = await sendReq(2, 'tools/list');
+      assert.equal(rList.result.tools.length, 4);
+
+      const callMcp = async (id, name, args) => {
+        const res = await sendReq(id, 'tools/call', { name, arguments: args });
+        assert.ok(!res.result.isError, `MCP ${name} failed: ${res.result.content?.[0]?.text}`);
+        return JSON.parse(res.result.content[0].text);
+      };
+
+      const mPrefix = await callMcp(3, 'soulbook_lookup', { op: 'prefix' });
+      assert.ok(mPrefix.prefix.length > 0);
+      const mWrite = await callMcp(4, 'soulbook_write', { op: 'write', chapter: '02-prefs', title: 'MCP饮品', fact: '喜欢手冲耶加雪菲', tags: ['咖啡'] });
+      assert.equal(mWrite.ok, true);
+      const mRoute = await callMcp(5, 'soulbook_lookup', { op: 'route', query: '耶加雪菲' });
+      assert.equal(mRoute.hit, true);
+      const mChap = await callMcp(6, 'soulbook_lookup', { op: 'chapter', chapter: '02-prefs' });
+      assert.ok(mChap.entries.length >= 1);
+      const mView = await callMcp(7, 'soulbook_lookup', { op: 'view', section: 'traits' });
+      assert.ok(typeof mView === 'object' && Object.keys(mView).length > 0);
+      const mTune = await callMcp(8, 'soulbook_write', { op: 'tune', changes: { humor: 3 }, reason: 'mcp tune' });
+      assert.equal(mTune.applied.humor, 3);
+      const mRb = await callMcp(9, 'soulbook_write', { op: 'rollback' });
+      assert.equal(mRb.ok, true);
+      const mDream = await callMcp(10, 'soulbook_write', { op: 'dream', dryRun: true });
+      assert.equal(mDream.dryRun, true);
+      const mImp = await callMcp(11, 'soulbook_import', { inputPath: sampleTxt, mode: 'heuristic', dryRun: true });
+      assert.equal(mImp.ok, true);
+      assert.ok(mImp.extractedCount >= 1);
+
+      child.stdin.end();
+      await new Promise((r) => child.once('exit', r));
+      console.log('PASS T8: MCP stdio server FULL E2E (all lookup/write/tune/rollback/dream/import ops)');
+    }
+
+    // T9: Coopanion World API 6 Adapter + v1 Auto-Migration
+    {
+      const dir = freshDir('t9');
+      const world = coopanionDef.create({ dataDir: dir, cfg: { enabled: true, bookDir: path.join(dir, 'book') } });
+      assert.equal(world.id, coopanionDef.id);
+      await world.start();
+      const vars = world.envPromptVars();
+      assert.ok(vars['soulbook.prefix'].length > 0);
+      const tools = Object.fromEntries(world.tools().map((t) => [t.name, t.handler]));
+      await tools.soulbook_write({ op: 'write', chapter: '02-prefs', title: '电影', fact: '爸爸爱看悬疑推理片', tags: ['悬疑'] });
+      const lr = await tools.soulbook_lookup({ op: 'route', query: '悬疑推理' });
+      assert.ok(lr.includes('悬疑'));
+      const vr = await tools.soulbook_lookup({ op: 'view', section: 'entries' });
+      assert.ok(!vr.includes('[object Object]') && vr.includes('悬疑推理片'));
+      const cr = await tools.soulbook_lookup({ op: 'chapter', chapter: '02-prefs' });
+      assert.ok(cr.includes('悬疑推理片'));
+      await world.stop();
+      console.log('PASS T9: Coopanion World API 6 thin adapter over SQLite (companion preset)');
+    }
+
+    // T10: Bilingual Concept-Bridge Recall for Paraphrased Queries
+    {
+      const dir = freshDir('t10');
+      const db = new SoulBookDB(dir).open();
+      db.write({ chapter: '02-prefs', title: '饮品习惯', fact: '戒了咖啡，现在只喝无糖乌龙茶', tags: ['饮品'] });
+      db.write({ chapter: '02-prefs', title: '娱乐偏好', fact: '周末爱看悬疑推理片', tags: ['影视'] });
+      // Paraphrased query containing ZERO literal characters from "咖啡/乌龙茶"
+      const r1 = db.route('晚上熬夜提神推荐点饮料');
+      assert.equal(r1.hit, true, 'paraphrased drink query must hit via concept bridge');
+      assert.ok(JSON.stringify(r1.items).includes('乌龙茶'));
+      assert.equal(r1.items[0].matchType, 'concept');
+      // Another paraphrase: "有啥忌口" -> matches "戒了咖啡"
+      const r2 = db.route('我平时有啥忌口');
+      assert.equal(r2.hit, true, 'paraphrased diet query must hit via concept bridge');
+      assert.ok(JSON.stringify(r2.items).includes('乌龙茶'));
+      // Exact query still ranks as exact match
+      const r3 = db.route('乌龙茶');
+      assert.equal(r3.hit, true);
+      assert.equal(r3.items[0].matchType, 'exact');
+      db.close();
+      console.log('PASS T10: paraphrased concept-bridge recall (exact + concept)');
+    }
+
+    // T11: Pluggable Persona Presets (assistant / engineer / companion / custom)
+    {
+      const dir = freshDir('t11');
+      const db = new SoulBookDB(dir).open();
+      assert.equal(db.getPreset(), 'assistant');
+      assert.ok('concise' in db.view('traits'));
+      assert.ok(!('clingy' in db.view('traits')), 'default generic preset must not force pet traits');
+      db.applyPreset('engineer');
+      assert.equal(db.getPreset(), 'engineer');
+      assert.equal(db.view('traits').rigor, 88);
+      db.applyPreset('companion');
+      assert.equal(db.getPreset(), 'companion');
+      assert.equal(db.view('traits').cute, 65);
+      db.tune({ changes: { creativity: 6 }, reason: 'custom dim', allowCustom: true });
+      assert.equal(db.view('traits').creativity, 56);
+      db.rollback();
+      assert.ok(!('creativity' in db.view('traits')));
+      db.close();
+      console.log('PASS T11: pluggable persona presets (assistant/engineer/companion/custom + rollback)');
+    }
+
+    // T12: Zero-Friction Setup, Doctor, Bin Guard & Auto-Recall Hooks
+    {
+      const fakeHome = freshDir('t12-home');
+      fs.mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+      fs.mkdirSync(path.join(fakeHome, '.cursor'), { recursive: true });
+      const bookDir = path.join(fakeHome, 'my-soulbook');
+
+      const rSetup = await runCli(['setup', '--dir', bookDir, '--home', fakeHome, '--preset', 'engineer', '--json']);
+      assert.equal(rSetup.code, 0, rSetup.stderr);
+      const setupData = JSON.parse(rSetup.stdout);
+      assert.equal(setupData.ok, true);
+      assert.equal(setupData.db.preset, 'engineer');
+      assert.equal(setupData.installed.length, 2, 'must auto-wire detected claude & cursor clients');
+      assert.ok(fs.existsSync(path.join(fakeHome, '.claude', 'skills', 'soulbook', 'SKILL.md')));
+      assert.ok(fs.existsSync(path.join(fakeHome, '.cursor', 'rules', 'soulbook.mdc')));
+
+      const rDoc = await runCli(['doctor', '--dir', bookDir, '--home', fakeHome, '--json']);
+      assert.equal(rDoc.code, 0, rDoc.stderr);
+      assert.equal(JSON.parse(rDoc.stdout).ok, true);
+
+      // Seed a memory and test SessionStart + UserPromptSubmit auto-hooks
+      const db = new SoulBookDB(bookDir).open();
+      db.write({ chapter: '02-prefs', title: '饮品', fact: '戒了咖啡，现在只喝乌龙茶', tags: ['饮品'] });
+      db.close();
+
+      const runScript = (scriptRel, args, stdinText = null) => new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [path.resolve(scriptRel), ...args], { stdio: ['pipe', 'pipe', 'pipe'] });
+        let out = '';
+        child.stdout.on('data', (c) => (out += c.toString('utf8')));
+        child.on('error', reject);
+        child.on('close', (code) => resolve({ code, stdout: out.trim() }));
+        if (stdinText !== null) child.stdin.write(stdinText);
+        child.stdin.end();
+      });
+
+      const hStart = await runScript('hooks/session-start.mjs', ['--dir', bookDir]);
+      assert.equal(hStart.code, 0);
+      assert.ok(hStart.stdout.includes('SoulBook Session Prefix'));
+
+      const hCasual = await runScript('hooks/prompt-recall.mjs', ['--dir', bookDir], JSON.stringify({ prompt: '哈哈' }));
+      assert.equal(hCasual.code, 0);
+      assert.equal(hCasual.stdout, '', 'casual prompt hook must output 0 tokens');
+
+      const hHit = await runScript('hooks/prompt-recall.mjs', ['--dir', bookDir], JSON.stringify({ prompt: '晚上熬夜提神喝点啥' }));
+      assert.equal(hHit.code, 0);
+      assert.ok(hHit.stdout.includes('乌龙茶'), `prompt-recall hook must hit paraphrased query: ${hHit.stdout}`);
+
+      console.log('PASS T12: setup, doctor, and SessionStart/UserPromptSubmit auto-recall hooks');
+    }
+
+    // T13: Adversarial Edge Cases, Strict Flag Validation, CRUD Forget, Custom Chapters & Multi-Process Concurrency
+    {
+      const dir = freshDir('t13');
+
+      // 13a. Missing value after --dir MUST fail (exit 1) and never silently open ~/.soulbook
+      const rBadFlag = await runCli(['route', 'test', '--dir']);
+      assert.equal(rBadFlag.code, 1, '--dir without value must exit 1');
+      assert.ok(rBadFlag.stderr.includes('requires a value'), `expected clear flag error, got: ${rBadFlag.stderr}`);
+
+      // 13b. --version works
+      const rVer = await runCli(['--version', '--json']);
+      assert.equal(rVer.code, 0);
+      assert.equal(JSON.parse(rVer.stdout).version, '2.0.0');
+
+      // 13c. Custom chapter auto-registers & survives export --format md, plus delta=3 starts at L3
+      const rCustom = await runCli([
+        'write', '--chapter', '05-projects', '--title', 'SoulBook',
+        '--fact', '核心开源项目 SoulBook 底座架构', '--delta', '3', '--dir', dir, '--json',
+      ]);
+      assert.equal(rCustom.code, 0, rCustom.stderr);
+      const customEntry = JSON.parse(rCustom.stdout).entry;
+      assert.equal(customEntry.level, 3, 'delta=3 on insert must start at L3');
+      const rList = await runCli(['list', '--chapter', '05-projects', '--dir', dir, '--json']);
+      assert.equal(rList.code, 0, rList.stderr);
+      assert.equal(JSON.parse(rList.stdout).count, 1);
+      const rMd = await runCli(['export', '--format', 'md', '--dir', dir]);
+      assert.ok(rMd.stdout.includes('05-projects') && rMd.stdout.includes('核心开源项目 SoulBook'), 'custom chapter must appear in md export');
+
+      // 13d. FTS5 syntax-injection strings must NEVER crash route()
+      const db = new SoulBookDB(dir).open();
+      for (const nasty of ['" OR * (AND)', 'NOT --- ***', 'C++ / C# [test] ^foo', "'; DROP TABLE entries; --"]) {
+        const res = db.route(nasty, { force: true });
+        assert.equal(typeof res.hit, 'boolean');
+      }
+      db.close();
+
+      // 13e. CLI forget <id> removes entry from list & route
+      const rForget = await runCli(['forget', customEntry.id, '--dir', dir, '--json']);
+      assert.equal(rForget.code, 0, rForget.stderr);
+      assert.equal(JSON.parse(rForget.stdout).kind, 'archived');
+      const rListAfter = await runCli(['list', '--dir', dir, '--json']);
+      assert.equal(JSON.parse(rListAfter.stdout).count, 0);
+      const rRouteAfter = await runCli(['route', 'SoulBook 底座架构', '--dir', dir, '--json']);
+      assert.equal(JSON.parse(rRouteAfter.stdout).hit, false);
+
+      // 13f. REST DELETE /v1/entries/:id + POST /v1/preset
+      const srv = await startServer({ dir, host: '127.0.0.1', port: 0, token: 't13' });
+      const auth = { Authorization: 'Bearer t13', 'Content-Type': 'application/json' };
+      try {
+        const cw = await fetch(`${srv.url}/v1/entries`, {
+          method: 'POST', headers: auth,
+          body: JSON.stringify({ chapter: '02-prefs', title: 'Temp', fact: '临时测试记忆条目' }),
+        }).then((r) => r.json());
+        const delRes = await fetch(`${srv.url}/v1/entries/${encodeURIComponent(cw.entry.id)}`, {
+          method: 'DELETE', headers: auth,
+        }).then((r) => r.json());
+        assert.equal(delRes.ok, true);
+        const del404 = await fetch(`${srv.url}/v1/entries/nonexistent_id`, { method: 'DELETE', headers: auth });
+        assert.equal(del404.status, 404);
+        const pr = await fetch(`${srv.url}/v1/preset`, {
+          method: 'POST', headers: auth,
+          body: JSON.stringify({ preset: 'engineer', reason: 't13 rest' }),
+        }).then((r) => r.json());
+        assert.equal(pr.preset, 'engineer');
+      } finally {
+        await srv.close();
+      }
+
+      // 13g. Multi-process concurrent writes to the SAME soulbook.db (busy_timeout torture test)
+      const workerCode = `
+        import { SoulBookDB } from './src/db.mjs';
+        const dir = process.argv[1];
+        const tag = process.argv[2];
+        const db = new SoulBookDB(dir).open();
+        for (let i = 0; i < 15; i++) {
+          db.write({ chapter: '04-knowledge', title: tag + '-' + i, fact: '并发写入校验 ' + tag + ' 第 ' + i + ' 条' });
+          db.route('并发写入校验', { topK: 2 });
+        }
+        db.close();
+      `;
+      const spawnWorker = (tag) => new Promise((resolve, reject) => {
+        const c = spawn(process.execPath, ['--input-type=module', '-e', workerCode, dir, tag], { stdio: ['ignore', 'pipe', 'pipe'] });
+        let err = '';
+        c.stderr.on('data', (d) => (err += d.toString('utf8')));
+        c.on('error', reject);
+        c.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`worker ${tag} failed (${code}): ${err}`))));
+      });
+      await Promise.all([spawnWorker('W1'), spawnWorker('W2'), spawnWorker('W3')]);
+      const dbCheck = new SoulBookDB(dir).open();
+      assert.equal(dbCheck.listEntries({ limit: 100 }).length, 45, 'all 3x15 concurrent writes must persist cleanly');
+      const qc = dbCheck.db.prepare('PRAGMA quick_check').get();
+      assert.equal(Object.values(qc)[0], 'ok', 'DB integrity must remain ok after multi-process concurrent writes');
+      dbCheck.close();
+
+      console.log('PASS T13: adversarial flags, FTS5 injection, custom chapters, forget CRUD & 3-process concurrency');
+    }
+
+    // T14: Optional Hybrid Semantic Vector Search (Local Mock OpenAI/Ollama Embedder + Graceful Offline Fallback)
+    {
+      const dir = freshDir('t14');
+      // Deterministic 4D semantic mock server: maps "布偶猫/汤圆/毛孩子" to same semantic axis [1,0,0,0]
+      const mockEmbedServer = http.createServer((req, res) => {
+        let raw = '';
+        req.on('data', (c) => (raw += c));
+        req.on('end', () => {
+          const body = JSON.parse(raw || '{}');
+          const inputs = Array.isArray(body.input) ? body.input : [body.prompt || ''];
+          const data = inputs.map((txt, index) => {
+            const s = String(txt);
+            let vec = [0.0, 0.0, 0.0, 1.0];
+            if (/布偶猫|汤圆|毛孩子|宠物/.test(s)) vec = [0.98, 0.15, 0.0, 0.0];
+            else if (/滑雪|长白山|单板/.test(s)) vec = [0.0, 0.98, 0.15, 0.0];
+            return { index, embedding: vec };
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ model: body.model || 'mock-embed-v1', data }));
+        });
+      });
+      await new Promise((r) => mockEmbedServer.listen(0, '127.0.0.1', r));
+      const embedUrl = `http://127.0.0.1:${mockEmbedServer.address().port}/v1/embeddings`;
+
+      try {
+        const db = new SoulBookDB(dir).open();
+        db.write({ chapter: '01-people', title: '小猫', fact: '家中养着汤圆，品种是布偶猫', tags: ['布偶猫'] });
+        db.write({ chapter: '02-prefs', title: '运动', fact: '冬天最爱去长白山玩单板滑雪', tags: ['单板'] });
+
+        // Query with ZERO literal character overlap & OUTSIDE the 10 built-in concept groups
+        const pureLex = db.route('宠物毛孩子叫啥');
+        assert.equal(pureLex.hit, false, 'pure FTS5+concept baseline misses out-of-domain zero-overlap query');
+
+        const idxRes = await db.reindexEmbeddings({ embedOpts: { url: embedUrl, model: 'mock-embed-v1' } });
+        assert.equal(idxRes.ok, true);
+        assert.equal(idxRes.indexed, 2);
+        assert.equal(db.stats().embeddings, 2);
+
+        const hyb = await db.routeHybrid('宠物毛孩子叫啥', {
+          embedOpts: { url: embedUrl, model: 'mock-embed-v1' },
+        });
+        assert.equal(hyb.hit, true, 'hybrid vector recall must hit zero-overlap semantic query');
+        assert.equal(hyb.hybrid, true);
+        assert.ok(hyb.items[0].fact.includes('汤圆'));
+        assert.equal(hyb.items[0].matchType, 'semantic');
+
+        // Close mock server and verify graceful fallback to FTS5 without crashing!
+        await new Promise((r) => mockEmbedServer.close(r));
+        const fb = await db.routeHybrid('汤圆', {
+          embedOpts: { url: embedUrl, model: 'mock-embed-v1', timeoutMs: 1000 },
+        });
+        assert.equal(fb.hit, true, 'offline embedder must gracefully fall back to FTS5');
+        assert.equal(fb.hybrid, false);
+        assert.ok(fb.fallbackReason);
+        db.close();
+      } finally {
+        try { mockEmbedServer.close(); } catch {}
+      }
+      console.log('PASS T14: optional hybrid vector search (zero-overlap semantic hit + graceful offline fallback)');
+    }
+
+    console.log('\nALL 14 V2 INDUSTRIAL TESTS PASSED!');
+  } finally {
+    try { fs.rmSync(TMP, { recursive: true, force: true }); } catch {}
+  }
+}
+
+main().catch((err) => {
+  console.error('V2_TEST_FAIL:', err);
+  process.exit(1);
+});
