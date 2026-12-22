@@ -20,7 +20,7 @@
       "bearerAuth": {
         "type": "http",
         "scheme": "bearer",
-        "description": "Required when server is started with --token (mandatory for non-loopback hosts)."
+        "description": "Mandatory Bearer authentication on all hosts (auto-generates a random token on loopback if --token is omitted; explicit --token required on non-loopback). Server also enforces Host/Origin/Referer same-origin validation and Content-Type: application/json on POST/PATCH."
       }
     },
     "schemas": {
@@ -271,10 +271,11 @@
     "/v1/entries/{id}": {
       "delete": {
         "operationId": "forgetEntry",
-        "summary": "Archive (or hard-delete with ?hard=true) a specific memory entry by ID",
+        "summary": "Archive (default), row-delete (?hard=true), or overwrite + VACUUM + WAL-checkpoint purge (?purge=true) a memory entry by ID",
         "parameters": [
           { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
-          { "name": "hard", "in": "query", "schema": { "type": "boolean", "default": false } }
+          { "name": "hard", "in": "query", "schema": { "type": "boolean", "default": false } },
+          { "name": "purge", "in": "query", "schema": { "type": "boolean", "default": false } }
         ],
         "responses": {
           "200": {
@@ -428,7 +429,8 @@
                   "format": { "type": "string", "enum": ["auto", "chatgpt", "claude", "wechat", "jsonl", "text"], "default": "auto" },
                   "mode": { "type": "string", "enum": ["auto", "ai", "plan", "heuristic"], "default": "auto" },
                   "dryRun": { "type": "boolean", "default": false },
-                  "maxChunks": { "type": "integer", "minimum": 1, "default": 20 }
+                  "maxChunks": { "type": "integer", "minimum": 1, "default": 20 },
+                  "allowCustomTraits": { "type": "boolean", "default": false }
                 }
               }
             }
@@ -456,7 +458,8 @@
                 "properties": {
                   "entries": { "type": "array", "items": { "$ref": "#/components/schemas/WriteEntryRequest" } },
                   "source": { "type": "string" },
-                  "traitHints": { "type": "object", "additionalProperties": { "type": "number" } }
+                  "traitHints": { "type": "object", "additionalProperties": { "type": "number" } },
+                  "allowCustomTraits": { "type": "boolean", "default": false }
                 }
               }
             }

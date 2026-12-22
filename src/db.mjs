@@ -132,11 +132,45 @@ export class SoulBookDB {
     this.options = options;
     const isFile = /\.(db|sqlite3?)$/i.test(targetPath);
     this.dbPath = isFile ? targetPath : path.join(targetPath, "soulbook.db");
-    fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+    this.bookDir = path.dirname(this.dbPath);
+    fs.mkdirSync(this.bookDir, { recursive: true });
     this.db = null;
     this._frozenPrefix = "";
     this._opened = false;
+    this._txDepth = 0;
+    this._spCounter = 0;
     this.open();
+  }
+
+  _withTransaction(fn) {
+    if (this._txDepth === 0) {
+      this.db.exec("BEGIN IMMEDIATE");
+      this._txDepth++;
+      try {
+        const result = fn();
+        this.db.exec("COMMIT");
+        return result;
+      } catch (err) {
+        try { this.db.exec("ROLLBACK"); } catch {}
+        throw err;
+      } finally {
+        this._txDepth--;
+      }
+    }
+    const sp = `sb_sp_${++this._spCounter}`;
+    this.db.exec(`SAVEPOINT ${sp}`);
+    this._txDepth++;
+    try {
+      const result = fn();
+      this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+      return result;
+    } catch (err) {
+      try { this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`); } catch {}
+      try { this.db.exec(`RELEASE SAVEPOINT ${sp}`); } catch {}
+      throw err;
+    } finally {
+      this._txDepth--;
+    }
   }
 
   open() {
@@ -218,6 +252,55 @@ export class SoulBookDB {
         vec BLOB NOT NULL,
         updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS learn_queue (
+        id TEXT PRIMARY KEY,
+        topic TEXT NOT NULL,
+        topic_norm TEXT NOT NULL,
+        reason TEXT DEFAULT '',
+        scope TEXT DEFAULT 'auto',
+        category TEXT DEFAULT 'tech',
+        priority INTEGER NOT NULL DEFAULT 5,
+        status TEXT NOT NULL DEFAULT 'pending',
+        entry_id TEXT DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        done_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_learn_queue_status_prio ON learn_queue(status, priority DESC, created_at ASC);
+      CREATE TABLE IF NOT EXISTS learn_history (
+        id TEXT PRIMARY KEY,
+        day TEXT NOT NULL,
+        topic TEXT NOT NULL,
+        topic_norm TEXT NOT NULL,
+        trigger TEXT NOT NULL DEFAULT 'chat',
+        category TEXT DEFAULT 'tech',
+        sources_json TEXT NOT NULL DEFAULT '[]',
+        chapter TEXT DEFAULT '',
+        title TEXT DEFAULT '',
+        summary TEXT DEFAULT '',
+        url TEXT DEFAULT '',
+        entry_id TEXT DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'learned',
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_learn_history_day_created ON learn_history(day, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_learn_history_norm ON learn_history(topic_norm, created_at DESC);
+      CREATE TABLE IF NOT EXISTS wiki_docs (
+        slug TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        title_norm TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        sources_json TEXT NOT NULL DEFAULT '[]',
+        entry_id TEXT DEFAULT '',
+        file_path TEXT NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 1,
+        chars INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_wiki_docs_updated ON wiki_docs(updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_wiki_docs_entry ON wiki_docs(entry_id);
     `);
   }
 
@@ -762,22 +845,49 @@ export class SoulBookDB {
     return null;
   }
 
-  _findAllMatches(text, tokens) {
+  _escapeLike(str) {
+    return String(str ?? "").replace(/[\\%_]/g, (ch) => "\\" + ch);
+  }
+
+  _findReplaceTargets(replaces, chapter, excludeId = "") {
+    const needle = String(replaces ?? "").trim();
+    if (!needle) return { mode: null, matches: [] };
+
+    // 1) Exact entry ID match takes strict precedence over keyword matching
+    const byId = this.db
+      .prepare("SELECT * FROM entries WHERE id = ? AND status = 'active' LIMIT 1")
+      .get(needle);
+    if (byId) {
+      return { mode: "id", matches: byId.id === excludeId ? [] : [byId] };
+    }
+
+    // 2) Guard against overly short or wildcard-only patterns wiping unrelated memories
+    const stripped = needle.replace(/[\\%_\s]+/g, "");
+    if (stripped.length < 2) {
+      return { mode: "keyword", matches: [] };
+    }
+
     const out = [];
     const seen = new Set();
-    const needle = String(text ?? "").trim();
-    if (!needle) return out;
-    const like = `%${needle}%`;
+    const like = `%${this._escapeLike(needle)}%`;
     const subRows = this.db
-      .prepare("SELECT * FROM entries WHERE status='active' AND (fact LIKE ? OR title LIKE ? OR tags_json LIKE ?)")
-      .all(like, like, like);
+      .prepare(
+        `SELECT * FROM entries
+         WHERE status='active' AND chapter = ?
+           AND (fact LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\' OR tags_json LIKE ? ESCAPE '\\')
+         ORDER BY updated_at DESC
+         LIMIT 10`
+      )
+      .all(chapter, like, like, like);
     for (const r of subRows) {
-      if (!seen.has(r.id)) {
+      if (r.id !== excludeId && !seen.has(r.id)) {
         out.push(r);
         seen.add(r.id);
       }
     }
-    if (tokens && tokens.length) {
+
+    const tokens = tokenize(needle);
+    if (tokens && tokens.length && out.length < 10) {
       const ftsQ = buildFtsQuery(tokens.slice(0, 16));
       if (ftsQ) {
         try {
@@ -785,17 +895,18 @@ export class SoulBookDB {
             .prepare(
               `SELECT e.* FROM entries_fts
                JOIN entries e ON e.id = entries_fts.id
-               WHERE entries_fts MATCH ? AND e.status='active'
-               LIMIT 20`
+               WHERE entries_fts MATCH ? AND e.status='active' AND e.chapter = ?
+               LIMIT 10`
             )
-            .all(ftsQ);
+            .all(ftsQ, chapter);
           const mySet = new Set(tokens);
           for (const c of cands) {
-            if (seen.has(c.id)) continue;
-            const cSet = new Set((c.tokens || "").split(/\s+/).filter(Boolean));
+            if (out.length >= 10) break;
+            if (c.id === excludeId || seen.has(c.id)) continue;
+            const cSet = new Set((c.tokens || "").split(/\s+/).filter((t) => t && !t.startsWith("c_")));
             const inter = [...mySet].filter((t) => cSet.has(t)).length;
             const coverage = mySet.size > 0 ? inter / mySet.size : 0;
-            if (coverage >= 0.7) {
+            if (coverage >= 0.75) {
               out.push(c);
               seen.add(c.id);
             }
@@ -805,7 +916,7 @@ export class SoulBookDB {
         }
       }
     }
-    return out;
+    return { mode: "keyword", matches: out };
   }
 
   // ---------- write ----------
@@ -819,7 +930,7 @@ export class SoulBookDB {
     source = "manual"
   } = {}) {
     if (!fact || !String(fact).trim()) {
-      return { ok: false, kind: "error", entry: null, replacedCount: 0, message: "empty fact" };
+      return { ok: false, kind: "error", entry: null, replacedCount: 0, replacedItems: [], message: "empty fact" };
     }
     fact = String(fact).trim();
     title = String(title || "").trim();
@@ -831,92 +942,108 @@ export class SoulBookDB {
     const concepts = expandConcepts(rawText);
     const tokensStr = Array.from(new Set([...tokens, ...concepts])).join(" ");
 
-    // Weaken/delete path
-    if (d < 0) {
-      const target = this._findDuplicate(chapter, fact, tokens);
-      if (!target) {
-        return {
-          ok: false,
-          kind: "not-found",
-          entry: null,
-          replacedCount: 0,
-          message: "no matching entry to weaken"
-        };
-      }
-      const newHits = Math.max(0, target.hits + d);
-      if (newHits <= 0) {
+    return this._withTransaction(() => {
+      // Weaken/delete path
+      if (d < 0) {
+        const target = this._findDuplicate(chapter, fact, tokens);
+        if (!target) {
+          return {
+            ok: false,
+            kind: "not-found",
+            entry: null,
+            replacedCount: 0,
+            replacedItems: [],
+            message: "no matching entry to weaken"
+          };
+        }
+        const newHits = Math.max(0, target.hits + d);
+        if (newHits <= 0) {
+          this.db
+            .prepare("UPDATE entries SET status='archived', updated_at=? WHERE id=?")
+            .run(now, target.id);
+          this._deleteFromFts(target.id);
+          return {
+            ok: true,
+            kind: "deleted",
+            entry: this._getEntry(target.id),
+            replacedCount: 0,
+            replacedItems: [],
+            message: "weakened to zero -> archived"
+          };
+        }
+        const newLevel = newHits >= 3 ? 3 : newHits >= 2 ? 2 : 1;
         this.db
-          .prepare("UPDATE entries SET status='archived', updated_at=? WHERE id=?")
-          .run(now, target.id);
-        this._deleteFromFts(target.id);
+          .prepare("UPDATE entries SET hits=?, level=?, updated_at=? WHERE id=?")
+          .run(newHits, newLevel, now, target.id);
         return {
           ok: true,
-          kind: "deleted",
+          kind: "weakened",
           entry: this._getEntry(target.id),
           replacedCount: 0,
-          message: "weakened to zero -> archived"
+          replacedItems: [],
+          message: "weakened"
         };
       }
-      const newLevel = newHits >= 3 ? 3 : newHits >= 2 ? 2 : 1;
-      this.db
-        .prepare("UPDATE entries SET hits=?, level=?, updated_at=? WHERE id=?")
-        .run(newHits, newLevel, now, target.id);
+
+      const dup = this._findDuplicate(chapter, fact, tokens);
+      let entryId;
+      let kind;
+      if (dup) {
+        const newHits = dup.hits + d;
+        const newLevel = newHits >= 3 ? 3 : newHits >= 2 ? 2 : 1;
+        this.db
+          .prepare("UPDATE entries SET hits=?, level=?, updated_at=?, last_hit_at=? WHERE id=?")
+          .run(newHits, newLevel, now, now, dup.id);
+        entryId = dup.id;
+        kind = "updated";
+      } else {
+        entryId = this._genId();
+        const initHits = Math.max(1, d);
+        const initLevel = initHits >= 3 ? 3 : initHits >= 2 ? 2 : 1;
+        this.db
+          .prepare("INSERT OR IGNORE INTO chapters(slug, title, keywords, updated_at) VALUES (?, ?, ?, ?)")
+          .run(chapter, chapter, chapter, now);
+        this.db
+          .prepare(
+            `INSERT INTO entries(id, chapter, title, fact, tags_json, tokens, hits, level, status, source, created_at, updated_at, last_hit_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`
+          )
+          .run(entryId, chapter, title, fact, JSON.stringify(tags), tokensStr, initHits, initLevel, source, now, now, now);
+        this._insertIntoFts(entryId, title, fact, tags, tokensStr);
+        kind = "inserted";
+      }
+
+      let replacedCount = 0;
+      let replaceMode = null;
+      const replacedItems = [];
+      if (replaces) {
+        const rep = this._findReplaceTargets(replaces, chapter, entryId);
+        replaceMode = rep.mode;
+        const repStmt = this.db.prepare(
+          "UPDATE entries SET status='superseded', superseded_by=?, updated_at=? WHERE id=?"
+        );
+        for (const m of rep.matches) {
+          if (m.id === entryId) continue;
+          repStmt.run(entryId, now, m.id);
+          this._deleteFromFts(m.id);
+          replacedCount++;
+          replacedItems.push({ id: m.id, chapter: m.chapter, title: m.title, fact: m.fact });
+        }
+      }
+
       return {
         ok: true,
-        kind: "weakened",
-        entry: this._getEntry(target.id),
-        replacedCount: 0,
-        message: "weakened"
+        kind,
+        entry: this._getEntry(entryId),
+        replacedCount,
+        replaceMode,
+        replacedItems,
+        message: kind,
       };
-    }
-
-    const dup = this._findDuplicate(chapter, fact, tokens);
-    let entryId;
-    let kind;
-    if (dup) {
-      const newHits = dup.hits + d;
-      const newLevel = newHits >= 3 ? 3 : newHits >= 2 ? 2 : 1;
-      this.db
-        .prepare("UPDATE entries SET hits=?, level=?, updated_at=?, last_hit_at=? WHERE id=?")
-        .run(newHits, newLevel, now, now, dup.id);
-      entryId = dup.id;
-      kind = "updated";
-    } else {
-      entryId = this._genId();
-      const initHits = Math.max(1, d);
-      const initLevel = initHits >= 3 ? 3 : initHits >= 2 ? 2 : 1;
-      this.db
-        .prepare("INSERT OR IGNORE INTO chapters(slug, title, keywords, updated_at) VALUES (?, ?, ?, ?)")
-        .run(chapter, chapter, chapter, now);
-      this.db
-        .prepare(
-          `INSERT INTO entries(id, chapter, title, fact, tags_json, tokens, hits, level, status, source, created_at, updated_at, last_hit_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`
-        )
-        .run(entryId, chapter, title, fact, JSON.stringify(tags), tokensStr, initHits, initLevel, source, now, now, now);
-      this._insertIntoFts(entryId, title, fact, tags, tokensStr);
-      kind = "inserted";
-    }
-
-    let replacedCount = 0;
-    if (replaces) {
-      const repTokens = tokenize(replaces);
-      const matches = this._findAllMatches(replaces, repTokens);
-      const repStmt = this.db.prepare(
-        "UPDATE entries SET status='superseded', superseded_by=?, updated_at=? WHERE id=?"
-      );
-      for (const m of matches) {
-        if (m.id === entryId) continue;
-        repStmt.run(entryId, now, m.id);
-        this._deleteFromFts(m.id);
-        replacedCount++;
-      }
-    }
-
-    return { ok: true, kind, entry: this._getEntry(entryId), replacedCount, message: kind };
+    });
   }
 
-  forget(id, { hard = false } = {}) {
+  forget(id, { hard = false, purge = false } = {}) {
     const cleanId = String(id || "").trim();
     if (!cleanId) {
       return { ok: false, id: "", kind: "error", entry: null, message: "entry id is required" };
@@ -926,28 +1053,45 @@ export class SoulBookDB {
       return { ok: false, id: cleanId, kind: "not-found", entry: null, message: `entry not found: ${cleanId}` };
     }
     const now = Date.now();
-    this._deleteFromFts(cleanId);
-    if (hard) {
-      this.db.prepare("DELETE FROM entries WHERE id = ?").run(cleanId);
-      return { ok: true, id: cleanId, kind: "deleted", entry: existing, message: `deleted ${cleanId}` };
+    const res = this._withTransaction(() => {
+      this._deleteFromFts(cleanId);
+      if (purge) {
+        this.db
+          .prepare("UPDATE entries SET title='', fact='', tags_json='[]', tokens='', source='purged' WHERE id = ?")
+          .run(cleanId);
+        this.db.prepare("UPDATE entries SET superseded_by = NULL WHERE superseded_by = ?").run(cleanId);
+        this.db.prepare("DELETE FROM entries WHERE id = ?").run(cleanId);
+        return { ok: true, id: cleanId, kind: "purged", purged: true, entry: existing, message: `purged ${cleanId}` };
+      }
+      if (hard) {
+        this.db.prepare("DELETE FROM entries WHERE id = ?").run(cleanId);
+        return { ok: true, id: cleanId, kind: "deleted", purged: false, entry: existing, message: `deleted ${cleanId}` };
+      }
+      this.db
+        .prepare("UPDATE entries SET status = 'archived', updated_at = ? WHERE id = ?")
+        .run(now, cleanId);
+      return {
+        ok: true,
+        id: cleanId,
+        kind: "archived",
+        purged: false,
+        entry: this._getEntry(cleanId),
+        message: `archived ${cleanId}`
+      };
+    });
+
+    if (purge) {
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      this.db.exec("VACUUM;");
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
     }
-    this.db
-      .prepare("UPDATE entries SET status = 'archived', updated_at = ? WHERE id = ?")
-      .run(now, cleanId);
-    return {
-      ok: true,
-      id: cleanId,
-      kind: "archived",
-      entry: this._getEntry(cleanId),
-      message: `archived ${cleanId}`
-    };
+    return res;
   }
 
   ingestBatch(items = [], { source = "import" } = {}) {
     if (!Array.isArray(items)) items = [];
     const stats = { inserted: 0, deduped: 0, replaced: 0, skipped: 0 };
-    this.db.exec("BEGIN");
-    try {
+    return this._withTransaction(() => {
       for (const it of items) {
         if (!it || !it.fact) {
           stats.skipped++;
@@ -976,16 +1120,8 @@ export class SoulBookDB {
           stats.skipped++;
         }
       }
-      this.db.exec("COMMIT");
-    } catch (e) {
-      try {
-        this.db.exec("ROLLBACK");
-      } catch {
-        /* ignore */
-      }
-      throw e;
-    }
-    return stats;
+      return stats;
+    });
   }
 
   // ---------- traits ----------
@@ -1013,21 +1149,17 @@ export class SoulBookDB {
       throw new Error(`Unknown preset "${presetName}". Available: ${Object.keys(PERSONA_PRESETS).join(", ")}`);
     }
     const now = Date.now();
-    const before = this._getTraits();
-    const snapshotId = this._saveSnapshot(now, reason || `preset:${presetName}`, before);
-    this.db.exec("BEGIN");
-    try {
+    const snapshotId = this._withTransaction(() => {
+      const before = this._getTraits();
+      const snapId = this._saveSnapshot(now, reason || `preset:${presetName}`, before);
       this.db.prepare("DELETE FROM traits").run();
       const ins = this.db.prepare("INSERT INTO traits(key, value, updated_at) VALUES (?, ?, ?)");
       for (const [k, v] of Object.entries(spec.traits)) ins.run(k, v, now);
       this.db
         .prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('persona_preset', ?)")
         .run(presetName);
-      this.db.exec("COMMIT");
-    } catch (e) {
-      try { this.db.exec("ROLLBACK"); } catch {}
-      throw e;
-    }
+      return snapId;
+    });
     this._frozenPrefix = this._buildPrefix();
     return { ok: true, preset: presetName, label: spec.label, snapshotId, traits: this._getTraits() };
   }
@@ -1047,57 +1179,87 @@ export class SoulBookDB {
 
   tune({ changes = {}, reason = "", allowCustom = false } = {}) {
     const now = Date.now();
-    const before = this._getTraits();
-    const after = { ...before };
-    const applied = {};
-    for (const [k, raw] of Object.entries(changes || {})) {
-      const key = String(k || "").trim();
-      if (!key) continue;
-      const isKnown = key in before;
-      if (!isKnown && !allowCustom) continue;
-      const delta = Math.max(-8, Math.min(8, Math.trunc(Number(raw) || 0)));
-      if (delta === 0) continue;
-      const cur = isKnown ? before[key] : 50;
-      const next = Math.max(0, Math.min(100, cur + delta));
-      if (next !== cur || !isKnown) {
-        after[key] = next;
-        applied[key] = next - cur;
+    return this._withTransaction(() => {
+      const before = this._getTraits();
+      const after = { ...before };
+      const applied = {};
+      const ignored = {};
+      for (const [k, raw] of Object.entries(changes || {})) {
+        const key = String(k || "").trim();
+        if (!key) continue;
+        const isKnown = key in before;
+        if (!isKnown) {
+          if (!allowCustom) {
+            ignored[key] = "unknown trait for current preset (set allowCustom=true to add)";
+            continue;
+          }
+          if (!/^[a-z][a-z0-9_-]{1,23}$/i.test(key)) {
+            ignored[key] = "invalid custom trait key (must match /^[a-z][a-z0-9_-]{1,23}$/i)";
+            continue;
+          }
+        }
+        const delta = Math.max(-8, Math.min(8, Math.trunc(Number(raw) || 0)));
+        if (delta === 0) {
+          ignored[key] = "zero delta";
+          continue;
+        }
+        const cur = isKnown ? before[key] : 50;
+        const next = Math.max(0, Math.min(100, cur + delta));
+        if (next !== cur || !isKnown) {
+          after[key] = next;
+          applied[key] = next - cur;
+        } else {
+          ignored[key] = "already at boundary (0 or 100)";
+        }
       }
-    }
-    const snapshotId = this._saveSnapshot(now, reason || "tune", before);
-    const upd = this.db.prepare(
-      "INSERT OR REPLACE INTO traits(key, value, updated_at) VALUES (?, ?, ?)"
-    );
-    for (const [k, v] of Object.entries(after)) upd.run(k, v, now);
-    return {
-      ok: true,
-      snapshotId,
-      before,
-      after,
-      applied,
-      message: Object.keys(applied).length ? `tuned: ${JSON.stringify(applied)}` : "no changes"
-    };
+      if (Object.keys(applied).length === 0) {
+        return {
+          ok: true,
+          snapshotId: null,
+          before,
+          after: before,
+          applied,
+          ignored,
+          message: Object.keys(ignored).length
+            ? `no changes (ignored: ${Object.keys(ignored).join(", ")})`
+            : "no changes"
+        };
+      }
+      const snapshotId = this._saveSnapshot(now, reason || "tune", before);
+      const upd = this.db.prepare(
+        "INSERT OR REPLACE INTO traits(key, value, updated_at) VALUES (?, ?, ?)"
+      );
+      for (const [k, v] of Object.entries(after)) upd.run(k, v, now);
+      return {
+        ok: true,
+        snapshotId,
+        before,
+        after,
+        applied,
+        ignored,
+        message: `tuned: ${JSON.stringify(applied)}`
+      };
+    });
   }
 
   rollback(snapshotId = "") {
-    let snap;
-    if (snapshotId) {
-      snap = this.db.prepare("SELECT * FROM snapshots WHERE id = ?").get(snapshotId);
-    } else {
-      snap = this.db.prepare("SELECT * FROM snapshots ORDER BY at DESC LIMIT 1").get();
-    }
-    if (!snap) {
-      return {
-        ok: false,
-        snapshotId: "",
-        traits: this._getTraits(),
-        message: "no snapshot found"
-      };
-    }
-    const traits = safeParseJson(snap.traits_json, {});
-    const now = Date.now();
-    this.db.exec("BEGIN");
-    try {
+    return this._withTransaction(() => {
+      let snap;
+      if (snapshotId) {
+        snap = this.db.prepare("SELECT * FROM snapshots WHERE id = ?").get(snapshotId);
+      } else {
+        snap = this.db.prepare("SELECT * FROM snapshots ORDER BY at DESC LIMIT 1").get();
+      }
+      if (!snap) {
+        return {
+          ok: false,
+          snapshotId: "",
+          traits: this._getTraits(),
+          message: "no snapshot found"
+        };
+      }
+      const traits = safeParseJson(snap.traits_json, {});
+      const now = Date.now();
       this.db.prepare("DELETE FROM traits").run();
       const upd = this.db.prepare(
         "INSERT OR REPLACE INTO traits(key, value, updated_at) VALUES (?, ?, ?)"
@@ -1105,24 +1267,19 @@ export class SoulBookDB {
       for (const [k, v] of Object.entries(traits)) {
         if (k && Number.isFinite(Number(v))) upd.run(k, Math.trunc(Number(v)), now);
       }
-      this.db.exec("COMMIT");
-    } catch (e) {
-      try { this.db.exec("ROLLBACK"); } catch {}
-      throw e;
-    }
-    return {
-      ok: true,
-      snapshotId: snap.id,
-      traits: this._getTraits(),
-      message: `restored ${snap.id}`
-    };
+      return {
+        ok: true,
+        snapshotId: snap.id,
+        traits: this._getTraits(),
+        message: `restored ${snap.id}`
+      };
+    });
   }
 
-  reflect({ summary = "", entries = [], changes = {}, reason = "" } = {}) {
+  reflect({ summary = "", entries = [], changes = {}, reason = "", allowCustom = false } = {}) {
     const now = Date.now();
     const day = new Date(now).toISOString().slice(0, 10);
-    this.db.exec("BEGIN");
-    try {
+    return this._withTransaction(() => {
       const changesJson = changes && Object.keys(changes).length ? JSON.stringify(changes) : null;
       const info = this.db
         .prepare("INSERT INTO diary(at, day, summary, changes_json) VALUES (?, ?, ?, ?)")
@@ -1150,10 +1307,9 @@ export class SoulBookDB {
 
       let tuned = null;
       if (changes && Object.keys(changes).length) {
-        tuned = this.tune({ changes, reason: reason || "reflect" });
+        tuned = this.tune({ changes, reason: reason || "reflect", allowCustom: Boolean(allowCustom) });
       }
 
-      this.db.exec("COMMIT");
       return {
         ok: true,
         diaryId,
@@ -1162,14 +1318,7 @@ export class SoulBookDB {
         tuned,
         message: "reflected"
       };
-    } catch (e) {
-      try {
-        this.db.exec("ROLLBACK");
-      } catch {
-        /* ignore */
-      }
-      throw e;
-    }
+    });
   }
 
   dream({ decayDays = 45, dryRun = false } = {}) {
@@ -1453,6 +1602,15 @@ export class SoulBookDB {
     if (section === "snapshots") {
       return this.db.prepare("SELECT id, at, reason FROM snapshots ORDER BY at DESC LIMIT 30").all();
     }
+    if (section === "learn_log") {
+      return this.getLearnLogs({ limit: 30 });
+    }
+    if (section === "learn_queue") {
+      return this.listLearnQueue({ status: "pending", limit: 30 });
+    }
+    if (section === "wiki") {
+      return this.listWikis({ limit: 30 });
+    }
     if (section === "prefix") return this._frozenPrefix;
     return {
       prefix: this._frozenPrefix,
@@ -1460,6 +1618,543 @@ export class SoulBookDB {
       stats: this.stats(),
       recentDiary: this.db.prepare("SELECT * FROM diary ORDER BY at DESC LIMIT 5").all()
     };
+  }
+
+  // ---------- active learning queue & daily log ----------
+  _localDay(ts = Date.now()) {
+    const d = new Date(ts);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+  }
+
+  _localHm(ts = Date.now()) {
+    const d = new Date(ts);
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  }
+
+  _normalizeTopic(topic) {
+    return String(topic || "")
+      .toLowerCase()
+      .replace(/[\s\u3000\-_.,!?;:'"()（）【】《》「」『』、。，！？：；/\\]+/g, "")
+      .trim();
+  }
+
+  getLearnLogFile() {
+    return path.join(this.bookDir, "LEARN_LOG.md");
+  }
+
+  _insertIntoSingleLearnLog(day, block) {
+    try {
+      fs.mkdirSync(this.bookDir, { recursive: true });
+      const filePath = this.getLearnLogFile();
+      const header = `# 主动学习日志\n\n> 单文件按日期汇总（对应知识库：\`${this.dbPath}\`）\n\n`;
+      let content = fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : header;
+      if (!content.trim()) content = header;
+
+      const dayHeading = `## ${day}`;
+      const idx = content.indexOf(dayHeading);
+      if (idx !== -1) {
+        const afterHeading = content.indexOf("\n", idx);
+        const insertPos = afterHeading === -1 ? content.length : afterHeading + 1;
+        const prefix = content.slice(0, insertPos).replace(/\n*$/, "\n\n");
+        const rest = content.slice(insertPos).replace(/^\n+/, "");
+        content = `${prefix}${block}\n\n${rest}`;
+      } else {
+        const firstSection = content.indexOf("\n## ");
+        if (firstSection !== -1) {
+          const head = content.slice(0, firstSection).replace(/\n*$/, "\n\n");
+          const tail = content.slice(firstSection + 1);
+          content = `${head}${dayHeading}\n\n${block}\n\n${tail}`;
+        } else {
+          content = `${content.replace(/\n*$/, "\n\n")}${dayHeading}\n\n${block}\n`;
+        }
+      }
+      fs.writeFileSync(filePath, content, "utf8");
+      return filePath;
+    } catch {
+      return "";
+    }
+  }
+
+  _appendLearnMarkdown({ day, ts, trigger, category, topic, sources, chapter, title, summary, url, status, wikiSlug = "", wikiChars = 0, wikiRev = 0 }) {
+    const triggerMap = {
+      auto: "闲时自学",
+      queue: "队列补课",
+      chat: "聊中学",
+      url: "链接研读",
+      dream: "夜间整理",
+    };
+    const catMap = {
+      tech: "前沿科技",
+      meme: "网络热梗",
+      news: "新闻趣事",
+      general: "综合知识",
+    };
+    const hm = this._localHm(ts || Date.now());
+    const tLabel = triggerMap[trigger] || trigger || "学习";
+    const cLabel = catMap[category] || category || "综合";
+    const srcStr = Array.isArray(sources) && sources.length ? sources.join(" / ") : "公开资料";
+    const wikiTag = wikiSlug ? ` + \`wiki/${wikiSlug}.md\` (${wikiChars}字·v${wikiRev || 1})` : "";
+    const chTag = chapter ? ` → \`${chapter}\`${wikiTag}` : wikiTag;
+    const headTitle = title || topic;
+    const lines = [
+      `- **${hm}** \`[${tLabel} · ${cLabel}]\` **${headTitle}**${chTag}${status && status !== "learned" ? ` (${status})` : ""}`,
+    ];
+    if (topic && title && topic !== title) {
+      lines.push(`  - 原主题：${topic}`);
+    }
+    lines.push(`  - 来源：${srcStr}${url ? ` (${url})` : ""}`);
+    if (summary) {
+      lines.push(`  - 干货：${String(summary).replace(/\s+/g, " ").trim()}`);
+    }
+    return this._insertIntoSingleLearnLog(day || this._localDay(ts || Date.now()), lines.join("\n"));
+  }
+
+  appendLearnLogNote(note, { day = "" } = {}) {
+    if (!note || !String(note).trim()) return "";
+    const targetDay = day && /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : this._localDay();
+    const hm = this._localHm(Date.now());
+    return this._insertIntoSingleLearnLog(targetDay, `- **${hm}** \`[自我迭代]\` ${String(note).trim()}`);
+  }
+
+  hasLearnedRecently(topic, { cooldownDays = 7 } = {}) {
+    const norm = this._normalizeTopic(topic);
+    if (!norm) return false;
+    const cutoff = Date.now() - Math.max(1, Number(cooldownDays) || 7) * 86400000;
+    const hit = this.db
+      .prepare(
+        `SELECT id, topic, status, created_at FROM learn_history
+         WHERE topic_norm = ? AND created_at >= ? AND status IN ('learned', 'fetched')
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(norm, cutoff);
+    if (hit) return true;
+
+    const recentTitles = this.db
+      .prepare("SELECT title FROM entries WHERE status='active' AND chapter IN ('04-knowledge', '03-memes') ORDER BY updated_at DESC LIMIT 200")
+      .all();
+    for (const r of recentTitles) {
+      const rn = this._normalizeTopic(r.title);
+      if (!rn) continue;
+      if (rn === norm || (norm.length >= 4 && rn.includes(norm)) || (rn.length >= 4 && norm.includes(rn))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  getRecentLearnedTopics({ days = 7, limit = 120 } = {}) {
+    const cutoff = Date.now() - Math.max(1, Number(days) || 7) * 86400000;
+    const rows = this.db
+      .prepare("SELECT DISTINCT topic FROM learn_history WHERE created_at >= ? ORDER BY created_at DESC LIMIT ?")
+      .all(cutoff, limit);
+    const entries = this.db
+      .prepare("SELECT title FROM entries WHERE status='active' AND chapter IN ('04-knowledge', '03-memes') ORDER BY updated_at DESC LIMIT ?")
+      .all(limit);
+    const out = new Set();
+    for (const r of rows) if (r.topic) out.add(r.topic);
+    for (const e of entries) if (e.title) out.add(e.title);
+    return Array.from(out);
+  }
+
+  enqueueLearn({
+    topic = "",
+    reason = "",
+    scope = "auto",
+    category = "tech",
+    priority = 5,
+    force = false,
+  } = {}) {
+    const clean = String(topic || "").trim();
+    if (!clean) return { ok: false, kind: "error", message: "empty topic" };
+    const norm = this._normalizeTopic(clean);
+    const existing = this.db
+      .prepare("SELECT * FROM learn_queue WHERE topic_norm = ? AND status IN ('pending', 'in_progress') LIMIT 1")
+      .get(norm);
+    if (existing) {
+      return { ok: true, kind: "duplicate", item: existing, message: `「${clean}」已在待学清单中` };
+    }
+    if (!force && this.hasLearnedRecently(clean, { cooldownDays: 7 })) {
+      return { ok: true, kind: "cooldown", item: null, message: `「${clean}」近 7 天已学过，跳过重复入队` };
+    }
+    const now = Date.now();
+    const id = `lq_${now.toString(36)}_${crypto.randomBytes(3).toString("hex")}`;
+    const prio = Math.min(10, Math.max(1, Math.trunc(Number(priority) || 5)));
+    const sc = ["auto", "cn", "global"].includes(scope) ? scope : "auto";
+    const cat = ["tech", "meme", "news", "general"].includes(category) ? category : "tech";
+    this.db
+      .prepare(
+        `INSERT INTO learn_queue(id, topic, topic_norm, reason, scope, category, priority, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+      )
+      .run(id, clean, norm, String(reason || "").trim(), sc, cat, prio, now, now);
+    const item = this.db.prepare("SELECT * FROM learn_queue WHERE id = ?").get(id);
+    return { ok: true, kind: "enqueued", item, message: `已加入待学清单：${clean}` };
+  }
+
+  listLearnQueue({ status = "pending", limit = 20 } = {}) {
+    if (status === "all") {
+      return this.db
+        .prepare("SELECT * FROM learn_queue ORDER BY priority DESC, created_at ASC LIMIT ?")
+        .all(limit);
+    }
+    return this.db
+      .prepare("SELECT * FROM learn_queue WHERE status = ? ORDER BY priority DESC, created_at ASC LIMIT ?")
+      .all(status, limit);
+  }
+
+  popNextLearnTopic() {
+    const now = Date.now();
+    // Recover stale in_progress items older than 30 min
+    this.db
+      .prepare("UPDATE learn_queue SET status='pending', updated_at=? WHERE status='in_progress' AND updated_at < ?")
+      .run(now, now - 30 * 60000);
+    const next = this.db
+      .prepare("SELECT * FROM learn_queue WHERE status='pending' ORDER BY priority DESC, created_at ASC LIMIT 1")
+      .get();
+    if (!next) return null;
+    this.db
+      .prepare("UPDATE learn_queue SET status='in_progress', updated_at=? WHERE id=?")
+      .run(now, next.id);
+    return { ...next, status: "in_progress" };
+  }
+
+  completeLearnQueue(idOrTopic, { status = "done", entryId = "" } = {}) {
+    const key = String(idOrTopic || "").trim();
+    if (!key) return { ok: false, updated: 0 };
+    const now = Date.now();
+    const st = ["done", "skipped", "pending"].includes(status) ? status : "done";
+    const doneAt = st === "done" || st === "skipped" ? now : null;
+    let res = this.db
+      .prepare("UPDATE learn_queue SET status=?, entry_id=?, updated_at=?, done_at=? WHERE id=?")
+      .run(st, entryId || "", now, doneAt, key);
+    if (!res.changes) {
+      const norm = this._normalizeTopic(key);
+      res = this.db
+        .prepare(
+          "UPDATE learn_queue SET status=?, entry_id=?, updated_at=?, done_at=? WHERE topic_norm=? AND status IN ('pending', 'in_progress')"
+        )
+        .run(st, entryId || "", now, doneAt, norm);
+    }
+    return { ok: true, updated: res.changes || 0 };
+  }
+
+  recordLearnHistory({
+    topic = "",
+    trigger = "chat",
+    category = "tech",
+    sources = [],
+    chapter = "",
+    title = "",
+    summary = "",
+    url = "",
+    entryId = "",
+    status = "learned",
+    writeFile = true,
+    wikiSlug = "",
+    wikiChars = 0,
+    wikiRev = 0,
+  } = {}) {
+    const now = Date.now();
+    const day = this._localDay(now);
+    const cleanTopic = String(topic || title || "").trim();
+    if (!cleanTopic) return { ok: false, message: "empty topic" };
+    const norm = this._normalizeTopic(cleanTopic);
+    const id = `lh_${now.toString(36)}_${crypto.randomBytes(3).toString("hex")}`;
+    const srcList = Array.isArray(sources) ? sources.filter(Boolean).map(String) : [];
+    this.db
+      .prepare(
+        `INSERT INTO learn_history(id, day, topic, topic_norm, trigger, category, sources_json, chapter, title, summary, url, entry_id, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        day,
+        cleanTopic,
+        norm,
+        String(trigger || "chat"),
+        String(category || "tech"),
+        JSON.stringify(srcList),
+        String(chapter || ""),
+        String(title || ""),
+        String(summary || ""),
+        String(url || ""),
+        String(entryId || ""),
+        String(status || "learned"),
+        now
+      );
+    let logFile = "";
+    if (writeFile && status === "learned") {
+      logFile = this._appendLearnMarkdown({
+        day,
+        ts: now,
+        trigger,
+        category,
+        topic: cleanTopic,
+        sources: srcList,
+        chapter,
+        title,
+        summary,
+        url,
+        status,
+        wikiSlug,
+        wikiChars,
+        wikiRev,
+      });
+    }
+    return { ok: true, id, day, logFile };
+  }
+
+  // ---------- L2 Deep Technical Wiki (On-Demand, Zero Prefix Bloat) ----------
+  getWikiDir() {
+    return path.join(this.bookDir, "wiki");
+  }
+
+  _slugifyWiki(raw) {
+    const cleaned = String(raw || "")
+      .toLowerCase()
+      .replace(/[<>:"/\\|?*\u0000-\u001f]+/g, " ")
+      .replace(/[^\u4e00-\u9fffa-z0-9\s\-_]+/g, " ")
+      .trim()
+      .replace(/[\s_]+/g, "-")
+      .replace(/-+/g, "-")
+      .replace(/^-|-$/g, "")
+      .slice(0, 48);
+    return cleaned || `note-${Date.now().toString(36)}`;
+  }
+
+  writeWiki({
+    slug = "",
+    title = "",
+    summary = "",
+    content = "",
+    tags = [],
+    sources = [],
+    entryId = "",
+    mode = "upsert",
+  } = {}) {
+    const cleanTitle = String(title || slug || "").trim();
+    const cleanContent = String(content || "").trim();
+    if (!cleanTitle || !cleanContent) {
+      return { ok: false, message: "empty title or content" };
+    }
+    const cleanSlug = this._slugifyWiki(slug || cleanTitle);
+    const titleNorm = this._normalizeTopic(cleanTitle);
+    const now = Date.now();
+    const day = this._localDay(now);
+    const wikiDir = this.getWikiDir();
+    fs.mkdirSync(wikiDir, { recursive: true });
+    const filePath = path.join(wikiDir, `${cleanSlug}.md`);
+
+    const existing = this.db.prepare("SELECT * FROM wiki_docs WHERE slug = ?").get(cleanSlug);
+    const rev = existing ? Number(existing.revision || 1) + 1 : 1;
+    const prevTags = existing ? safeParseJson(existing.tags_json, []) : [];
+    const prevSources = existing ? safeParseJson(existing.sources_json, []) : [];
+    const mergedTags = Array.from(new Set([...prevTags, ...(Array.isArray(tags) ? tags : [])].filter(Boolean).map(String)));
+    const mergedSources = Array.from(new Set([...prevSources, ...(Array.isArray(sources) ? sources : [])].filter(Boolean).map(String)));
+    const cleanSummary = String(summary || existing?.summary || cleanContent.slice(0, 140)).trim();
+
+    let finalDoc = "";
+    const metaHeader = [
+      `# ${cleanTitle}`,
+      "",
+      `> **L2 深度技术手册** · 版本 \`v${rev}\` · 更新 \`${day}\` · 标签：${mergedTags.join(" / ") || "技术"} · 来源：${mergedSources.join(" / ") || "公开资料"}`,
+      `>`,
+      `> **一句话本质**：${cleanSummary}`,
+      "",
+    ].join("\n");
+
+    if (existing && mode === "append" && fs.existsSync(filePath)) {
+      const oldRaw = fs.readFileSync(filePath, "utf8");
+      const bodyStart = oldRaw.indexOf("\n## ");
+      const oldBody = bodyStart !== -1 ? oldRaw.slice(bodyStart + 1).trim() : oldRaw.trim();
+      finalDoc = `${metaHeader}${oldBody}\n\n## 迭代补充 · ${day} (v${rev})\n\n${cleanContent}\n`;
+    } else {
+      finalDoc = `${metaHeader}${cleanContent}\n`;
+    }
+
+    fs.writeFileSync(filePath, finalDoc, "utf8");
+    const chars = finalDoc.length;
+
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE wiki_docs
+           SET title=?, title_norm=?, summary=?, tags_json=?, sources_json=?, entry_id=?, file_path=?, revision=?, chars=?, updated_at=?
+           WHERE slug=?`
+        )
+        .run(
+          cleanTitle,
+          titleNorm,
+          cleanSummary,
+          JSON.stringify(mergedTags),
+          JSON.stringify(mergedSources),
+          entryId || existing.entry_id || "",
+          filePath,
+          rev,
+          chars,
+          now,
+          cleanSlug
+        );
+    } else {
+      this.db
+        .prepare(
+          `INSERT INTO wiki_docs(slug, title, title_norm, summary, tags_json, sources_json, entry_id, file_path, revision, chars, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          cleanSlug,
+          cleanTitle,
+          titleNorm,
+          cleanSummary,
+          JSON.stringify(mergedTags),
+          JSON.stringify(mergedSources),
+          entryId || "",
+          filePath,
+          rev,
+          chars,
+          now,
+          now
+        );
+    }
+
+    return { ok: true, slug: cleanSlug, title: cleanTitle, filePath, revision: rev, chars, mode: existing ? mode : "created" };
+  }
+
+  listWikis({ limit = 30 } = {}) {
+    const lim = Math.min(100, Math.max(1, Number(limit) || 30));
+    return this.db
+      .prepare("SELECT * FROM wiki_docs ORDER BY updated_at DESC LIMIT ?")
+      .all(lim)
+      .map((r) => ({
+        slug: r.slug,
+        title: r.title,
+        summary: r.summary,
+        tags: safeParseJson(r.tags_json, []),
+        sources: safeParseJson(r.sources_json, []),
+        entryId: r.entry_id,
+        filePath: r.file_path,
+        revision: r.revision,
+        chars: r.chars,
+        updatedDay: this._localDay(r.updated_at),
+        updatedAt: r.updated_at,
+      }));
+  }
+
+  findWikiForEntry(entryId = "", title = "") {
+    if (entryId) {
+      const byId = this.db.prepare("SELECT slug, title, revision, chars FROM wiki_docs WHERE entry_id = ? LIMIT 1").get(entryId);
+      if (byId) return byId;
+    }
+    if (title) {
+      const norm = this._normalizeTopic(title);
+      if (norm) {
+        const byNorm = this.db.prepare("SELECT slug, title, revision, chars FROM wiki_docs WHERE title_norm = ? LIMIT 1").get(norm);
+        if (byNorm) return byNorm;
+      }
+    }
+    return null;
+  }
+
+  readWiki(slugOrQuery, { maxChars = 2800 } = {}) {
+    const raw = String(slugOrQuery || "").trim();
+    if (!raw) return { ok: false, message: "empty slug or query" };
+
+    let row = this.db.prepare("SELECT * FROM wiki_docs WHERE slug = ?").get(this._slugifyWiki(raw));
+    if (!row) {
+      const norm = this._normalizeTopic(raw);
+      if (norm) {
+        const all = this.db.prepare("SELECT * FROM wiki_docs ORDER BY updated_at DESC LIMIT 100").all();
+        row = all.find(
+          (r) =>
+            r.title_norm === norm ||
+            (norm.length >= 3 && (r.title_norm.includes(norm) || norm.includes(r.title_norm))) ||
+            r.slug.includes(this._slugifyWiki(raw))
+        );
+      }
+    }
+    if (!row) {
+      const routed = this.route(raw, { force: true, maxItems: 5 });
+      if (routed?.hit) {
+        for (const it of routed.items || []) {
+          const hit = this.db.prepare("SELECT * FROM wiki_docs WHERE entry_id = ? LIMIT 1").get(it.id);
+          if (hit) {
+            row = hit;
+            break;
+          }
+        }
+      }
+    }
+    if (!row) return { ok: false, message: `未找到与「${raw}」对应的深度技术手册。` };
+    if (!fs.existsSync(row.file_path)) {
+      return { ok: false, message: `手册文件丢失：${row.file_path}` };
+    }
+    let content = fs.readFileSync(row.file_path, "utf8");
+    const cap = Math.max(400, Number(maxChars) || 2800);
+    if (content.length > cap) {
+      content = content.slice(0, cap - 24) + "\n…（已按上下文预算截断）";
+    }
+    return {
+      ok: true,
+      slug: row.slug,
+      title: row.title,
+      revision: row.revision,
+      chars: row.chars,
+      filePath: row.file_path,
+      content,
+    };
+  }
+
+  getLearnLogs({ day = "", limit = 20, status = "" } = {}) {
+    const lim = Math.min(100, Math.max(1, Number(limit) || 20));
+    let rows;
+    if (day && status) {
+      rows = this.db
+        .prepare("SELECT * FROM learn_history WHERE day = ? AND status = ? ORDER BY created_at DESC LIMIT ?")
+        .all(day, status, lim);
+    } else if (day) {
+      rows = this.db
+        .prepare("SELECT * FROM learn_history WHERE day = ? ORDER BY created_at DESC LIMIT ?")
+        .all(day, lim);
+    } else if (status) {
+      rows = this.db
+        .prepare("SELECT * FROM learn_history WHERE status = ? ORDER BY created_at DESC LIMIT ?")
+        .all(status, lim);
+    } else {
+      rows = this.db
+        .prepare("SELECT * FROM learn_history ORDER BY created_at DESC LIMIT ?")
+        .all(lim);
+    }
+    return rows.map((r) => ({
+      id: r.id,
+      day: r.day,
+      time: this._localHm(r.created_at),
+      topic: r.topic,
+      trigger: r.trigger,
+      category: r.category,
+      sources: safeParseJson(r.sources_json, []),
+      chapter: r.chapter,
+      title: r.title,
+      summary: r.summary,
+      url: r.url,
+      entryId: r.entry_id,
+      status: r.status,
+      createdAt: r.created_at,
+    }));
+  }
+
+  todayLearnCount({ day = "", trigger = "" } = {}) {
+    const targetDay = day && /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : this._localDay();
+    if (trigger) {
+      return this.db
+        .prepare("SELECT COUNT(*) AS c FROM learn_history WHERE day = ? AND trigger = ? AND status IN ('learned', 'fetched')")
+        .get(targetDay, trigger).c;
+    }
+    return this.db
+      .prepare("SELECT COUNT(*) AS c FROM learn_history WHERE day = ? AND status = 'learned'")
+      .get(targetDay).c;
   }
 
   stats() {
@@ -1481,6 +2176,17 @@ export class SoulBookDB {
     const diaryCount = this.db.prepare("SELECT COUNT(*) AS c FROM diary").get().c;
     const snapshotCount = this.db.prepare("SELECT COUNT(*) AS c FROM snapshots").get().c;
     const embeddingCount = this.db.prepare("SELECT COUNT(*) AS c FROM embeddings").get().c;
+    const today = this._localDay();
+    const todayLearned = this.db
+      .prepare("SELECT COUNT(*) AS c FROM learn_history WHERE day = ? AND status = 'learned'")
+      .get(today).c;
+    const pendingQueue = this.db
+      .prepare("SELECT COUNT(*) AS c FROM learn_queue WHERE status = 'pending'")
+      .get().c;
+    const totalLearnHistory = this.db
+      .prepare("SELECT COUNT(*) AS c FROM learn_history WHERE status = 'learned'")
+      .get().c;
+    const wikiCount = this.db.prepare("SELECT COUNT(*) AS c FROM wiki_docs").get().c;
     return {
       dbPath: this.dbPath,
       dbBytes: this._dbBytes(),
@@ -1489,7 +2195,16 @@ export class SoulBookDB {
       embeddings: embeddingCount,
       diary: diaryCount,
       snapshots: snapshotCount,
-      traits: this._getTraits()
+      traits: this._getTraits(),
+      learn: {
+        day: today,
+        todayLearned,
+        pendingQueue,
+        totalLearned: totalLearnHistory,
+        wikiCount,
+        wikiDir: this.getWikiDir(),
+        logFile: this.getLearnLogFile(),
+      },
     };
   }
 

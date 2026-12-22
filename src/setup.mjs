@@ -41,12 +41,29 @@ function buildInstalledSkillMd({ repoRoot, bookDir, cursorMdc = false }) {
 function wireClaudeHooks(settingsPath, sessionCmd, recallCmd) {
   let obj = {};
   if (fs.existsSync(settingsPath)) {
+    const raw = fs.readFileSync(settingsPath, "utf8");
+    let parsed;
     try {
-      obj = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
-      if (!obj || typeof obj !== "object" || Array.isArray(obj)) obj = {};
-    } catch {
-      obj = {};
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      const backupPath = `${settingsPath}.corrupt.${Date.now()}.bak`;
+      fs.copyFileSync(settingsPath, backupPath);
+      const e = new Error(
+        `Refused to overwrite corrupt Claude settings JSON at ${settingsPath} (backed up to ${backupPath}): ${err?.message || err}`
+      );
+      e.backupPath = backupPath;
+      throw e;
     }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      const backupPath = `${settingsPath}.corrupt.${Date.now()}.bak`;
+      fs.copyFileSync(settingsPath, backupPath);
+      const e = new Error(
+        `Refused to overwrite non-object Claude settings JSON at ${settingsPath} (backed up to ${backupPath})`
+      );
+      e.backupPath = backupPath;
+      throw e;
+    }
+    obj = parsed;
   }
   if (!obj.hooks || typeof obj.hooks !== "object") obj.hooks = {};
 

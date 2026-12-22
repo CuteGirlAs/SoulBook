@@ -62,6 +62,7 @@ const TOOLS = [
         },
         id: { type: "string" },
         hard: { type: "boolean" },
+        purge: { type: "boolean" },
         preset: { type: "string" },
         allowCustom: { type: "boolean" },
         chapter: { type: "string" },
@@ -157,7 +158,7 @@ function handleWrite(args = {}) {
         source: "mcp",
       });
     case "forget":
-      return db.forget(args.id, { hard: Boolean(args.hard) });
+      return db.forget(args.id, { hard: Boolean(args.hard), purge: Boolean(args.purge) });
     case "preset":
       return db.applyPreset(args.preset, { reason: args.reason || "mcp preset" });
     case "tune": {

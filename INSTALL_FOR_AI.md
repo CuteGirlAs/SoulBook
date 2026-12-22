@@ -28,7 +28,7 @@ node bin/soulbook.mjs setup --dir ~/.soulbook --preset assistant --target auto -
 node bin/soulbook.mjs doctor --dir ~/.soulbook --json
 npm test
 ```
-Confirm `doctor` outputs `"ok": true` and `npm test` prints `ALL 15 V2.1 INDUSTRIAL TESTS PASSED!`.
+Confirm `doctor` outputs `"ok": true` and `npm test` prints `ALL 20 V2.1 INDUSTRIAL & SECURITY TESTS PASSED!`.
 
 ## Step 3 — Wire Native MCP Tools (Recommended)
 `setup --json` prints a ready-to-paste `mcpConfig`. Merge it into the client's MCP config (`claude_desktop_config.json`, `.cursor/mcp.json`, or Antigravity `mcp_config.json`) so the AI also gets native `soulbook_lookup`, `soulbook_write`, `soulbook_learn`, and `soulbook_import` tools.

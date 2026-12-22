@@ -6,8 +6,9 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import { SoulBookDB } from '../src/db.mjs';
-import { detectFormat, parseChatLog, importSource } from '../src/importer.mjs';
+import { detectFormat, parseChatLog, importSource, buildAiPrompt, resolveLlmCreds } from '../src/importer.mjs';
 import { startServer } from '../src/server.mjs';
+import { fetchPublicUrl, isPublicHost, isPublicIp, resolveAndValidatePublicHost } from '../src/web-learn.mjs';
 import coopanionDef from '../src/coopanion.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -735,7 +736,360 @@ async function main() {
       console.log('PASS T15: Antigravity protojson hooks + debounce + capture hints, demo, server guard, import truncation warning & OpenAPI 3.1');
     }
 
-    console.log('\nALL 15 V2.1 INDUSTRIAL TESTS PASSED!');
+    // T16: P0 AI Importer Regression (messages array, creds isolation, HTTP 400, malformed JSON, partial & total failure)
+    {
+      const dir = freshDir('t16');
+      // 16a. buildAiPrompt returns valid [{role, content}] messages array
+      const msgs = buildAiPrompt('User: hello', ['concise', 'humor']);
+      assert.ok(Array.isArray(msgs) && msgs.length >= 1, 'buildAiPrompt must return an array of message objects');
+      assert.equal(msgs[msgs.length - 1].role, 'user');
+      assert.ok(msgs[0].content.includes('concise') && msgs[0].content.includes('humor'));
+
+      // 16b. resolveLlmCreds never mixes provider A key with provider B base URL
+      const c1 = resolveLlmCreds({ env: { SOULBOOK_LLM_KEY: 'sk-custom', DEEPSEEK_API_KEY: 'sk-ds' } });
+      assert.equal(c1.provider, 'soulbook');
+      assert.equal(c1.apiKey, 'sk-custom');
+      assert.ok(!c1.apiBase.includes('deepseek'), 'SOULBOOK_LLM_KEY must not be sent to deepseek base');
+      const c2 = resolveLlmCreds({ apiKey: 'sk-explicit', env: { DEEPSEEK_API_KEY: 'sk-ds' } });
+      assert.equal(c2.provider, 'custom');
+      assert.ok(!c2.apiBase.includes('deepseek'), 'explicit apiKey must not be routed to deepseek base');
+      const c3 = resolveLlmCreds({ env: { DEEPSEEK_API_KEY: 'sk-ds' } });
+      assert.equal(c3.provider, 'deepseek');
+      assert.ok(c3.apiBase.includes('deepseek'));
+
+      // 16c. Local mock OpenAI-compatible server for success, 400, malformed, partial fail, total fail
+      let scenario = 'ok';
+      let callCount = 0;
+      const mockLlm = http.createServer((req, res) => {
+        callCount++;
+        let raw = '';
+        req.on('data', (c) => (raw += c));
+        req.on('end', () => {
+          const body = JSON.parse(raw || '{}');
+          if (!Array.isArray(body.messages)) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'messages must be an array' }));
+            return;
+          }
+          if (scenario === 'http400') {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'bad request' }));
+            return;
+          }
+          if (scenario === 'malformed') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end('{not-valid-json');
+            return;
+          }
+          if (scenario === 'partial') {
+            if (callCount === 1) {
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({
+                choices: [{ message: { content: JSON.stringify({ entries: [{ chapter: '02-prefs', title: '饮品', fact: '喜欢手冲瑰夏咖啡', tags: ['咖啡'] }], traitHints: { humor: 3 } }) } }],
+              }));
+            } else {
+              res.writeHead(500, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'upstream error' }));
+            }
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  entries: [{ chapter: '02-prefs', title: '编辑器', fact: '主力使用 Neovim 写 Rust', tags: ['Rust'] }],
+                  traitHints: { concise: 4 },
+                }),
+              },
+            }],
+          }));
+        });
+      });
+      await new Promise((r) => mockLlm.listen(0, '127.0.0.1', r));
+      const mockBase = `http://127.0.0.1:${mockLlm.address().port}/v1`;
+      const logFile = path.join(dir, 'chat.txt');
+      fs.writeFileSync(
+        logFile,
+        Array.from({ length: 16 }, (_, i) => `User: 对话内容第 ${i + 1} 句，包含足够字符用来切分多个测试块。`).join('\n'),
+        'utf8'
+      );
+
+      try {
+        const db = new SoulBookDB(dir).open();
+        // Success
+        scenario = 'ok'; callCount = 0;
+        const rOk = await importSource(db, logFile, { mode: 'ai', apiBase: mockBase, apiKey: 'test-key', model: 'mock-m', maxChars: 2000 });
+        assert.equal(rOk.ok, true);
+        assert.equal(rOk.extractedCount, 1);
+        assert.equal(rOk.tune.applied.concise, 4);
+        assert.equal(db.view('traits').concise, 74);
+
+        // HTTP 400 -> all failed -> ok:false
+        scenario = 'http400'; callCount = 0;
+        const r400 = await importSource(db, logFile, { mode: 'ai', apiBase: mockBase, apiKey: 'test-key', model: 'mock-m', maxChars: 2000 });
+        assert.equal(r400.ok, false);
+        assert.ok(r400.failedChunks >= 1 && r400.chunkErrors[0].status === 400);
+
+        // Malformed JSON -> ok:false
+        scenario = 'malformed'; callCount = 0;
+        const rMal = await importSource(db, logFile, { mode: 'ai', apiBase: mockBase, apiKey: 'test-key', model: 'mock-m', maxChars: 2000 });
+        assert.equal(rMal.ok, false);
+        assert.ok(rMal.chunkErrors[0].reason.includes('Invalid provider JSON'));
+
+        // Partial failure (2 chunks: #1 ok, #2 HTTP 500) -> ok:true, partialFailure:true, chunk 1 persisted!
+        scenario = 'partial'; callCount = 0;
+        const rPart = await importSource(db, logFile, { mode: 'ai', apiBase: mockBase, apiKey: 'test-key', model: 'mock-m', maxChars: 350, maxChunks: 2 });
+        assert.equal(rPart.ok, true);
+        assert.equal(rPart.partialFailure, true);
+        assert.equal(rPart.succeededChunks, 1);
+        assert.equal(rPart.failedChunks, 1);
+        assert.equal(db.route('瑰夏咖啡').hit, true);
+
+        // CLI non-zero exit when all chunks fail
+        scenario = 'http400'; callCount = 0;
+        const cliFail = await new Promise((resolve, reject) => {
+          const c = spawn(process.execPath, [CLI_ENTRY, 'import', logFile, '--mode', 'ai', '--dir', dir, '--json'], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env: { ...process.env, SOULBOOK_LLM_KEY: 'test-key', SOULBOOK_LLM_BASE: mockBase, SOULBOOK_LLM_MODEL: 'mock-m' },
+          });
+          let out = '';
+          c.stdout.on('data', (d) => (out += d.toString('utf8')));
+          c.on('error', reject);
+          c.on('close', (code) => resolve({ code, out }));
+        });
+        assert.equal(cliFail.code, 1, 'CLI must exit non-zero when all AI import chunks fail');
+        db.close();
+      } finally {
+        await new Promise((r) => mockLlm.close(r));
+      }
+      console.log('PASS T16: P0 AI importer (messages array, creds isolation, HTTP 400, malformed JSON, partial & total fail)');
+    }
+
+    // T17: P0 SSRF Hardening (trailing dot localhost., DNS loopback, IPv6 hex-mapped, redirect to loopback, byte cap)
+    {
+      let localHits = 0;
+      const localSecretSrv = http.createServer((req, res) => {
+        localHits++;
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('TOP_SECRET_LOCAL_DATA');
+      });
+      await new Promise((r) => localSecretSrv.listen(0, '127.0.0.1', r));
+      const secretPort = localSecretSrv.address().port;
+
+      try {
+        // 17a. Trailing dot bypass & IPv4/IPv6 edge cases
+        assert.equal(isPublicHost('localhost.'), false);
+        assert.equal(isPublicHost('LOCALHOST..'), false);
+        assert.equal(isPublicHost('127.0.0.1.'), false);
+        assert.equal(isPublicIp('::ffff:7f00:1'), false);
+        assert.equal(isPublicIp('::ffff:127.0.0.1'), false);
+        assert.equal(isPublicIp('93.184.216.34'), true);
+
+        const rDot = await fetchPublicUrl(`http://localhost.:${secretPort}/secret`);
+        assert.equal(rDot.ok, false);
+        assert.equal(localHits, 0, 'localhost. must NEVER reach local HTTP server');
+
+        // 17b. Domain resolving to loopback blocked before connecting
+        const rRebind = await fetchPublicUrl(`http://rebind.example:${secretPort}/secret`, {
+          resolver: async () => [{ address: '127.0.0.1', family: 4 }],
+        });
+        assert.equal(rRebind.ok, false);
+        assert.ok(rRebind.error.includes('blocked private/loopback'));
+        assert.equal(localHits, 0);
+
+        // 17c. Valid public DNS resolution succeeds with injectable resolver
+        const rPub = await resolveAndValidatePublicHost('public.example', {
+          resolver: async () => [{ address: '93.184.216.34', family: 4 }],
+        });
+        assert.equal(rPub.ok, true);
+        assert.equal(rPub.address, '93.184.216.34');
+
+        // 17d. Manual redirect re-validates every hop & blocks redirect to loopback
+        const rRedir = await fetchPublicUrl('http://public.example/start', {
+          resolver: async (host) => {
+            if (host === 'public.example') return [{ address: '93.184.216.34', family: 4 }];
+            return [{ address: '127.0.0.1', family: 4 }];
+          },
+          httpHop: async (parsed) => {
+            if (parsed.hostname === 'public.example') {
+              return { ok: false, status: 302, headers: { location: `http://127.0.0.1:${secretPort}/secret` }, text: '', redirect: `http://127.0.0.1:${secretPort}/secret` };
+            }
+            throw new Error('redirect to loopback should have been blocked before hop 2');
+          },
+        });
+        assert.equal(rRedir.ok, false);
+        assert.ok(rRedir.error.includes('blocked private/loopback'));
+        assert.equal(localHits, 0);
+
+        // 17e. Streaming byte cap stops reading early
+        let hopMaxBytesSeen = 0;
+        const rCap = await fetchPublicUrl('http://public.example/huge', {
+          maxBytes: 256,
+          resolver: async () => [{ address: '93.184.216.34', family: 4 }],
+          httpHop: async (_p, _r, opts) => {
+            hopMaxBytesSeen = opts.maxBytes;
+            return { ok: true, status: 200, headers: {}, text: 'A'.repeat(opts.maxBytes), truncatedBytes: true, bytesRead: opts.maxBytes };
+          },
+        });
+        assert.equal(rCap.ok, true);
+        assert.equal(hopMaxBytesSeen, 256);
+      } finally {
+        await new Promise((r) => localSecretSrv.close(r));
+      }
+      console.log('PASS T17: P0 SSRF hardening (localhost., DNS loopback, IPv6 mapped, per-hop redirect & byte cap)');
+    }
+
+    // T18: P0 HTTP Server Default Mandatory Auth, Timing-Safe Token, Host/Origin/Referer & Content-Type 415
+    {
+      const dir = freshDir('t18');
+      // Start on loopback WITHOUT explicit token -> MUST auto-generate random token & reject unauth!
+      const srv = await startServer({ dir, host: '127.0.0.1', port: 0 });
+      try {
+        assert.equal(srv.generatedToken, true);
+        assert.ok(typeof srv.token === 'string' && srv.token.length >= 32);
+
+        // No token -> 401
+        const rNoTok = await fetch(`${srv.url}/v1/health`);
+        assert.equal(rNoTok.status, 401);
+
+        // Wrong token -> 401
+        const rBadTok = await fetch(`${srv.url}/v1/health`, { headers: { Authorization: 'Bearer wrong-token' } });
+        assert.equal(rBadTok.status, 401);
+
+        // Cross-site Origin -> 403
+        const rCrossOrigin = await fetch(`${srv.url}/v1/health`, {
+          headers: { Authorization: `Bearer ${srv.token}`, Origin: 'https://evil.example' },
+        });
+        assert.equal(rCrossOrigin.status, 403);
+        assert.equal(rCrossOrigin.headers.get('access-control-allow-origin'), null);
+
+        // Forged Host header -> 403 (using raw http.request)
+        const port = new URL(srv.url).port;
+        const rForgedHost = await new Promise((resolve, reject) => {
+          const req = http.request({
+            host: '127.0.0.1', port: Number(port), path: '/v1/health', method: 'GET',
+            headers: { Host: `evil.example:${port}`, Authorization: `Bearer ${srv.token}` },
+          }, (res) => { res.resume(); resolve(res.statusCode); });
+          req.on('error', reject);
+          req.end();
+        });
+        assert.equal(rForgedHost, 403);
+
+        // text/plain simple request on POST -> 415
+        const rTextPlain = await fetch(`${srv.url}/v1/entries`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${srv.token}`, 'Content-Type': 'text/plain' },
+          body: JSON.stringify({ chapter: '02-prefs', fact: 'should be rejected' }),
+        });
+        assert.equal(rTextPlain.status, 415);
+
+        // Valid Bearer + application/json -> 200
+        const rGood = await fetch(`${srv.url}/v1/entries`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${srv.token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ chapter: '02-prefs', title: 'AuthOK', fact: '认证与同源校验全部通过' }),
+        });
+        assert.equal(rGood.status, 200);
+      } finally {
+        await srv.close();
+      }
+      console.log('PASS T18: P0 HTTP server (mandatory auto-token, 401, cross-site Origin 403, forged Host 403, text/plain 415)');
+    }
+
+    // T19: P1 traitHints (ignored vs allowCustom) & replaces (exact ID, same-chapter scope, escaped wildcards)
+    {
+      const dir = freshDir('t19');
+      const db = new SoulBookDB(dir).open();
+
+      // 19a. Unknown trait is explicitly reported in ignored (not silently pretended)
+      const tIgn = db.tune({ changes: { playful: 4 }, reason: 'test ignored' });
+      assert.deepEqual(tIgn.applied, {});
+      assert.ok(tIgn.ignored.playful, 'unknown trait must be reported in ignored');
+      assert.equal(tIgn.snapshotId, null);
+
+      // 19b. With allowCustom=true, custom trait persists & matches applied
+      const tCust = db.tune({ changes: { playful: 4 }, reason: 'test custom', allowCustom: true });
+      assert.equal(tCust.applied.playful, 4);
+      assert.equal(db.view('traits').playful, 54);
+
+      // 19c. replaces: exact ID match takes priority, wildcard %/_ escaped, other chapters untouched
+      const eCoffeePref = db.write({ chapter: '02-prefs', title: '咖啡A', fact: '习惯每天喝一杯冰美式咖啡' }).entry;
+      const eCoffeePref2 = db.write({ chapter: '02-prefs', title: '咖啡B', fact: '周末偶尔喝手冲黑咖啡' }).entry;
+      const eCoffeeKnow = db.write({ chapter: '04-knowledge', title: '咖啡知识', fact: '咖啡豆烘焙度分浅中深三种' }).entry;
+
+      // Wildcard '%' or '_' must NOT wipe entries!
+      const rWild = db.write({ chapter: '02-prefs', title: '测试', fact: '百分号测试100%', replaces: '%' });
+      assert.equal(rWild.replacedCount, 0, 'wildcard % must never wipe unrelated memories');
+      assert.equal(db.listEntries({ chapter: '02-prefs' }).length, 3);
+
+      // Exact ID match replaces ONLY eCoffeePref, leaving eCoffeePref2 & eCoffeeKnow untouched!
+      const rById = db.write({ chapter: '02-prefs', title: '新饮品', fact: '改成只喝无糖乌龙茶', replaces: eCoffeePref.id });
+      assert.equal(rById.replaceMode, 'id');
+      assert.equal(rById.replacedCount, 1);
+      assert.equal(rById.replacedItems[0].id, eCoffeePref.id);
+      assert.ok(db.listEntries({ chapter: '02-prefs' }).some((x) => x.id === eCoffeePref2.id), 'other entry in same chapter must survive ID replace');
+      assert.ok(db.listEntries({ chapter: '04-knowledge' }).some((x) => x.id === eCoffeeKnow.id), 'other chapter must survive');
+
+      // Keyword replace in 02-prefs replaces eCoffeePref2 but NOT eCoffeeKnow in 04-knowledge!
+      const rByKw = db.write({ chapter: '02-prefs', title: '戒咖啡', fact: '彻底不喝手冲了', replaces: '手冲黑咖啡' });
+      assert.equal(rByKw.replaceMode, 'keyword');
+      assert.equal(rByKw.replacedCount, 1);
+      assert.equal(rByKw.replacedItems[0].id, eCoffeePref2.id);
+      assert.ok(db.listEntries({ chapter: '04-knowledge' }).some((x) => x.id === eCoffeeKnow.id));
+      db.close();
+      console.log('PASS T19: P1 traitHints ignored/allowCustom & replaces exact-ID + escaped-wildcard + chapter-scoped');
+    }
+
+    // T20: P1 Savepoint Rollback Atomicity, Privacy Purge (VACUUM/WAL) & Corrupt Claude Settings Backup
+    {
+      const dir = freshDir('t20');
+      const db = new SoulBookDB(dir).open();
+
+      // 20a. Savepoint atomicity: mid-transaction failure rolls back completely (even inside nested reflect)
+      const beforeCount = db.listEntries().length;
+      assert.throws(() => {
+        db._withTransaction(() => {
+          db.write({ chapter: '02-prefs', title: 'RollbackMe', fact: '这条记录不应该被提交' });
+          throw new Error('simulated mid-tx crash');
+        });
+      }, /simulated mid-tx crash/);
+      assert.equal(db.listEntries().length, beforeCount, 'savepoint rollback must undo write cleanly');
+
+      // 20b. Privacy purge removes plaintext from SQLite file & WAL after VACUUM + checkpoint
+      const sentinel = 'SECRET_PURGE_SENTINEL_99481_XYZ';
+      const secretEntry = db.write({ chapter: '02-prefs', title: 'Secret', fact: `机密信息 ${sentinel}` }).entry;
+      const purgeRes = db.forget(secretEntry.id, { purge: true });
+      assert.equal(purgeRes.ok, true);
+      assert.equal(purgeRes.kind, 'purged');
+      assert.equal(purgeRes.purged, true);
+      db.close();
+      const rawDbBytes = fs.readFileSync(path.join(dir, 'soulbook.db'));
+      assert.equal(rawDbBytes.includes(Buffer.from(sentinel, 'utf8')), false, 'purged plaintext must not remain in soulbook.db');
+      const walPath = path.join(dir, 'soulbook.db-wal');
+      if (fs.existsSync(walPath)) {
+        const rawWal = fs.readFileSync(walPath);
+        assert.equal(rawWal.includes(Buffer.from(sentinel, 'utf8')), false, 'purged plaintext must not remain in WAL');
+      }
+
+      // 20c. Corrupt Claude settings.json is backed up and NEVER overwritten
+      const fakeHome = freshDir('t20-home');
+      const claudeDir = path.join(fakeHome, '.claude');
+      fs.mkdirSync(claudeDir, { recursive: true });
+      const corruptContent = '{ "theme": "dark", BROKEN_JSON_DO_NOT_OVERWRITE ';
+      const settingsPath = path.join(claudeDir, 'settings.json');
+      fs.writeFileSync(settingsPath, corruptContent, 'utf8');
+
+      const rSetupCorrupt = await runCli(['setup', '--dir', path.join(fakeHome, 'book'), '--target', 'claude', '--home', fakeHome, '--json']);
+      assert.equal(rSetupCorrupt.code, 1, 'setup must refuse and fail when Claude settings.json is corrupt');
+      assert.equal(fs.readFileSync(settingsPath, 'utf8'), corruptContent, 'original corrupt settings.json must NOT be overwritten');
+      const backups = fs.readdirSync(claudeDir).filter((f) => f.startsWith('settings.json.corrupt.') && f.endsWith('.bak'));
+      assert.equal(backups.length, 1, 'corrupt settings.json must be backed up before refusing');
+
+      console.log('PASS T20: P1 savepoint rollback atomicity, privacy purge (VACUUM/WAL) & corrupt settings.json backup');
+    }
+
+    console.log('\nALL 20 V2.1 INDUSTRIAL & SECURITY TESTS PASSED!');
   } finally {
     try { fs.rmSync(TMP, { recursive: true, force: true }); } catch {}
   }

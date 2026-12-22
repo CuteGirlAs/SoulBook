@@ -14,7 +14,7 @@
 <h3>把你所有 AI 的记忆、知识与演化性格，装进电脑里唯一一个可随身带走的文件（<code>soulbook.db</code>）。</h3>
 
 <p>
-  30 秒导入 ChatGPT / Claude / 微信历史聊天记录，无缝接入 <b>Claude Code</b>、<b>Cursor</b>、<b>Codex</b>、<b>Antigravity</b> 或任意 AI 伴侣——<b>零外部依赖、零 Docker、100% 保住大模型缓存省 Token。</b>
+  30 秒导入 ChatGPT / Claude / 微信历史聊天记录，无缝接入 <b>Claude Code</b>、<b>Cursor</b>、<b>Codex</b>、<b>Antigravity</b> 或任意 AI 伴侣——<b>零外部依赖、零 Docker、冻结 L0 前缀对大模型提示词缓存友好。</b>
 </p>
 
 <p>
@@ -52,8 +52,8 @@
 | :--- | :--- | :--- | :--- |
 | **安装与依赖** | 无 | 要装 Docker / 向量库 / 云端 Key | **0 外部依赖**（Node 22.5+ 内置 SQLite+FTS5） |
 | **可迁移性** | 一堆零散 `.md` | 依赖库服务迁移麻烦 | **唯一单文件 `soulbook.db`**，U 盘拷走即用 |
-| **省钱（KV 缓存保护）** | 每次改写就破坏缓存 | 视实现而定 | **100% 冻结保护**（开场仅 ~68 字固定前缀，省 99.69% Token） |
-| **日常闲聊开销** | 照样读或塞提示词 | 还要调向量接口花钱耗时 | **0 查库 · `0.005 毫秒` · 0 Token**（100% 自动放行） |
+| **提示词前缀稳定** | 每次改写就破坏缓存 | 视实现而定 | **冻结 ~68 字 L0 前缀**（实测会话中 0 次变动） |
+| **日常闲聊开销** | 照样读或塞提示词 | 还要调向量接口花钱耗时 | **进程内零查库门控**（`route()` 微基准 ~0.005ms，0 注入 Token） |
 | **换说法搜记忆** | 只能死字面匹配 | 强依赖外部向量模型 | **内置双语概念桥接 + 可选本地 Ollama / 云端混合向量检索** |
 | **老记忆搬家** | 手动复制粘贴 | 自己写脚本 | **内置 ChatGPT / Claude / 微信 / JSONL / 文本万能导入** |
 | **性格养成** | 写死的人设提示词 | 无 | **可切换预设（通用助手 / 极客搭档 / 桌面伴侣）+ 限幅防跑偏 + 后悔药回滚** |
@@ -67,7 +67,7 @@
 flowchart LR
   H["ChatGPT · Claude · 微信 · 文本"] -->|"soulbook import"| DB[("soulbook.db\nSQLite WAL + FTS5 + 可选 Float32 向量")]
   W["免 Key 国内外联网自学"] -->|"soulbook learn"| DB
-  DB -->|"0.005ms 闲聊放行\n+ FTS5 / 概念桥接 / 混合向量"| I1["UNIX --json CLI & SKILL.md"]
+  DB -->|"进程内闲聊门控\n+ FTS5 / 概念桥接 / 混合向量"| I1["UNIX --json CLI & SKILL.md"]
   DB --> I2["标准 MCP 服务 (soulbook-mcp)"]
   DB --> I3["OpenAPI 3.1 HTTP (soulbook serve)"]
   DB --> I4["零感自动召回钩子 (Hooks)"]
@@ -118,9 +118,10 @@ node bin/soulbook.mjs write --chapter 02-prefs --title "饮品" \
 # 极速查记忆（字面 & 换说法都支持）
 node bin/soulbook.mjs route "晚上熬夜提神推荐点饮料" --dir ~/.soulbook
 
-# 查看记忆清单 & 按编号精准删掉记错的条目
+# 查看记忆清单 & 按编号精准遗忘（默认归档；--hard 删行；--purge 覆写正文并执行 VACUUM 与 WAL 清理）
 node bin/soulbook.mjs list --dir ~/.soulbook
 node bin/soulbook.mjs forget <条目ID> --dir ~/.soulbook
+node bin/soulbook.mjs forget <条目ID> --purge --dir ~/.soulbook
 
 # 定期做梦整理：自动合并重复记忆、淡忘过时琐事
 node bin/soulbook.mjs dream --decay-days 45 --dir ~/.soulbook
@@ -181,18 +182,20 @@ soulbook serve [--port 3847] [--host 127.0.0.1] [--token <secret>]
 | 指标 | 传统全量塞上下文 | **SoulBook（SQLite+FTS5）** |
 | :--- | ---: | ---: |
 | 开场冻结前缀长度 | 584,446 字 | **68 字** |
-| 会话中途前缀变动次数 | 20 次 | **0 次** |
-| KV 缓存保活率 | 90.0% | **100.0%** |
-| 日常闲聊跳过率（0 查库） | 0.0% | **100.0%** |
-| 日常闲聊平均耗时 | — | **0.005 毫秒** |
-| 1 万条精准查书平均耗时 | — | **23.7 毫秒** |
+| 会话中途前缀变动次数（实测） | 20 次 | **0 次** |
+| 进程内 L0 前缀稳定率（实测） | 90.0% | **100.0%** |
+| 进程内闲聊零查库跳过率 | 0.0% | **100.0%** |
+| 进程内 `route()` 闲聊门控平均耗时 | — | **~0.005 毫秒** |
+| 1 万条精准查书进程内平均耗时 | — | **~23.7 毫秒** |
 | 目标记忆召回命中率 | — | **100.0%** |
-| 未命中缓存 Token 节省率 | — | **99.69%** |
+| 按字符公式估算的未缓存提示词缩减率 | — | **~99.69%** |
+
+*(注：以上耗时为进程内 `SoulBookDB` 微基准，不含 CLI/钩子子进程启动时间；稳定率与字符缩减率由程序内字符长度推算，非大模型供应商账单实测。)*
 
 任意 Windows / macOS / Linux 新电脑 10 秒复现验收：
 ```bash
-npm test       # 14 项全链路 + 3 进程并发 + 混合向量 + 抗注入极限测试（约 3 秒）
-npm run bench  # 1 万条真实数据基准压测
+npm test       # 完整自动化回归、安全与并发测试套
+npm run bench  # 1 万条真实数据进程内微基准
 ```
 
 ---

@@ -10,7 +10,7 @@ import { runSetup, runDoctor, runUninstall } from "./setup.mjs";
 
 const VERSION = "2.1.0";
 const BOOLEAN_FLAGS = new Set([
-  "json", "force", "refresh", "dry-run", "stdin", "help", "allow-custom", "yes", "hard", "version", "hybrid", "no-hooks", "allow-insecure-remote",
+  "json", "force", "refresh", "dry-run", "stdin", "help", "allow-custom", "yes", "hard", "purge", "version", "hybrid", "no-hooks",
 ]);
 
 function parseArgs(argv) {
@@ -150,16 +150,16 @@ Commands:
   route <query> [--top 3] [--force] [--hybrid]  Fast-path gate + FTS5/concept/hybrid recall
   embed [--force]                               Index optional semantic vectors (Ollama/OpenAI)
   write --fact <text> [--chapter 02-prefs] [--title <t>]
-        [--tags a,b] [--replaces <id>] [--delta 1]
+        [--tags a,b] [--replaces <id-or-keyword>] [--delta 1]
   list [--chapter <ch>] [--level 1|2|3] [--limit 50]
-  forget <id> [--hard]                          Archive (or hard-delete) an entry by ID
+  forget <id> [--hard|--purge]                  Archive, delete row (--hard), or vacuum/wipe (--purge)
   tune --set humor=+5,concise=+3 [--reason <r>] [--allow-custom]
   rollback [snapshotId]
   dream [--decay-days 45] [--dry-run]
   import <path> [--format auto|chatgpt|claude|wechat|jsonl|text]
-                [--mode auto|ai|plan|heuristic]
+                [--mode auto|ai|plan|heuristic] [--allow-custom]
                 [--dry-run] [--max-chunks 20]
-  ingest [--stdin] [--file <json>]              Commit JSON entries transactionally
+  ingest [--stdin] [--file <json>] [--allow-custom]
   export [--format json|md] [--out <file>]
   learn <query> [--url <u>]... [--scope auto|cn|global]
   setup [--target auto|claude|cursor|codex|antigravity] [--dir <path>] [--preset <p>] [--no-hooks]
@@ -167,7 +167,7 @@ Commands:
   demo                                          Run a 3-second zero-setup interactive showcase (temp DB)
   doctor                                        Run full environment & DB self-check
   migrate-v1 <v1StateJsonPath>                  Import v1 state.json
-  serve [--port 3847] [--host 127.0.0.1] [--token <t>]
+  serve [--port 3847] [--host 127.0.0.1] [--token <t>]  Bearer auth mandatory (auto-generates random token on loopback if omitted)
   mcp                                           Run MCP server (reads process.argv)
   help                                          This message
 `);
@@ -202,14 +202,23 @@ async function main() {
 
   // Long-running commands: do NOT open/close a DB handle here.
   if (cmd === "serve") {
-    await startServer({
+    const srv = await startServer({
       dir,
       port: Number(flags.port ?? 3847),
       host: flags.host ?? "127.0.0.1",
       token: flags.token,
-      allowInsecureRemote: Boolean(flags["allow-insecure-remote"]),
       json,
     });
+    if (json) {
+      process.stdout.write(JSON.stringify({ ok: true, url: srv.url, token: srv.token, generatedToken: srv.generatedToken }) + "\n");
+    } else {
+      process.stdout.write(`✓ SoulBook HTTP API listening at ${srv.url}\n`);
+      if (srv.generatedToken) {
+        process.stdout.write(`  Generated Bearer token (pass --token to set explicitly): ${srv.token}\n`);
+      } else {
+        process.stdout.write(`  Bearer auth enabled (using configured --token)\n`);
+      }
+    }
     return;
   }
 
@@ -471,9 +480,11 @@ async function main() {
         const id = positional[0] ?? (typeof flags.id === "string" ? flags.id : "");
         if (!id) throw new Error("forget <id> is required (run `soulbook list` to view IDs)");
         const hard = Boolean(flags.hard);
-        const result = db.forget(id, { hard });
+        const purge = Boolean(flags.purge);
+        const result = db.forget(id, { hard, purge });
         if (!result.ok) throw new Error(result.message || `entry not found: ${id}`);
-        emit(json, result, `✓ ${result.kind === "deleted" ? "Deleted" : "Archived"} ${id}`);
+        const label = result.kind === "purged" ? "Purged (vacuumed)" : result.kind === "deleted" ? "Deleted" : "Archived";
+        emit(json, result, `✓ ${label} ${id}`);
         break;
       }
 
@@ -525,6 +536,7 @@ async function main() {
           mode: flags.mode ?? "auto",
           dryRun: Boolean(flags["dry-run"]),
           maxChunks: Number(flags["max-chunks"] ?? 20),
+          allowCustomTraits: Boolean(flags["allow-custom"]),
         });
         if (!result?.ok) throw new Error(result?.error || "import failed");
         const count = result?.extractedCount ?? result?.chunks?.length ?? 0;
@@ -559,7 +571,7 @@ async function main() {
 
         const result = db.ingestBatch(entries, { source: "ingest" });
         const tune = traitHints && typeof traitHints === "object" && Object.keys(traitHints).length
-          ? db.tune({ changes: traitHints, reason: "ingest" })
+          ? db.tune({ changes: traitHints, reason: "ingest", allowCustom: Boolean(flags["allow-custom"]) })
           : null;
         emit(
           json,

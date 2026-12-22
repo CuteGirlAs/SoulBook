@@ -91,22 +91,25 @@ try {
     return s[Math.min(s.length - 1, Math.floor(s.length * 0.99))] || 0;
   };
   const dbSizeMb = (fs.statSync(path.join(TMP, 'soulbook.db')).size / 1024 / 1024).toFixed(2);
+  const sbStabilityPct = (((200 - prefixMutations) / 200) * 100).toFixed(1);
+  const naiveStabilityPct = (((200 - naiveCacheBreaks) / 200) * 100).toFixed(1);
   const sbUncachedChars = prefix0.length + sbInjectedChars;
-  const savingsPct = (100 - (sbUncachedChars / Math.max(1, naiveUncachedChars + naivePrefixSize)) * 100).toFixed(2);
+  const charReductionPct = (100 - (sbUncachedChars / Math.max(1, naiveUncachedChars + naivePrefixSize)) * 100).toFixed(2);
 
-  console.log('# SoulBook v2 Industrial Benchmark — 10,000 Memories × 200 Turns\n');
+  console.log('# SoulBook v2.1 In-Process Microbenchmark — 10,000 Memories × 200 Turns\n');
+  console.log('> Note: All timings below are in-process `SoulBookDB` calls (excluding CLI/hook subprocess startup). Prefix stability & character reduction are computed from observed in-process string lengths, not provider KV-cache billing telemetry.\n');
   console.log(`- Bulk ingest 10,000 rows into SQLite+FTS5: **${seedMs.toFixed(0)} ms** (DB size: **${dbSizeMb} MB**)`);
   console.log(`- Frozen L0 prefix size: **${prefix0.length} chars** (vs Naive dump: **${naivePrefixSize.toLocaleString()} chars**)\n`);
-  console.log('| Metric | Naive Dump-All | SoulBook v2 (SQLite+FTS5) |');
+  console.log('| Metric | Naive Dump-All | SoulBook (SQLite+FTS5) |');
   console.log('| :--- | ---: | ---: |');
-  console.log(`| Mid-session prefix mutations | ${naiveCacheBreaks} | **${prefixMutations}** |`);
-  console.log(`| KV-cache preservation rate | ${(100 - naiveCacheBreaks / 2).toFixed(1)}% | **100.0%** |`);
-  console.log(`| Casual-chat zero-SQL skip rate | 0.0% | **${((casualSkipped / 140) * 100).toFixed(1)}%** |`);
-  console.log(`| Avg casual gate latency | — | **${avg(casualLat).toFixed(3)} ms** |`);
-  console.log(`| Avg FTS5 lookup @ 10,000 rows | — | **${avg(ftsLat).toFixed(3)} ms** |`);
-  console.log(`| p99 FTS5 lookup @ 10,000 rows | — | **${p99(ftsLat).toFixed(3)} ms** |`);
+  console.log(`| Observed mid-session L0 prefix mutations | ${naiveCacheBreaks} | **${prefixMutations}** |`);
+  console.log(`| In-process L0 prefix stability rate (observed) | ${naiveStabilityPct}% | **${sbStabilityPct}%** |`);
+  console.log(`| Casual-chat zero-SQL skip rate (in-process) | 0.0% | **${((casualSkipped / 140) * 100).toFixed(1)}%** |`);
+  console.log(`| Avg in-process \`route()\` casual gate latency | — | **${avg(casualLat).toFixed(3)} ms** |`);
+  console.log(`| Avg in-process FTS5 lookup @ 10,000 rows | — | **${avg(ftsLat).toFixed(3)} ms** |`);
+  console.log(`| p99 in-process FTS5 lookup @ 10,000 rows | — | **${p99(ftsLat).toFixed(3)} ms** |`);
   console.log(`| Targeted recall hit rate | — | **${((ftsHits / 60) * 100).toFixed(1)}%** |`);
-  console.log(`| Uncached prompt token savings | — | **${savingsPct}%** |`);
+  console.log(`| Formula-estimated uncached prompt char reduction | — | **${charReductionPct}%** |`);
 
   db.close();
 } finally {

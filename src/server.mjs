@@ -1,6 +1,7 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { SoulBookDB } from "./db.mjs";
 import { importSource } from "./importer.mjs";
@@ -65,17 +66,105 @@ async function parseJsonBody(req) {
   return parsed;
 }
 
+function timingSafeEqualStr(a, b) {
+  const ha = crypto.createHash("sha256").update(String(a ?? ""), "utf8").digest();
+  const hb = crypto.createHash("sha256").update(String(b ?? ""), "utf8").digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
 function checkAuth(req, token) {
-  if (!token) return true;
+  if (!token || typeof token !== "string") return false;
   const header = req.headers["authorization"];
   if (typeof header !== "string") return false;
   const m = /^Bearer\s+(.+)$/i.exec(header.trim());
-  return Boolean(m) && m[1] === token;
+  if (!m) return false;
+  return timingSafeEqualStr(m[1], token);
+}
+
+function parseHostHeader(hostHeader) {
+  if (typeof hostHeader !== "string" || !hostHeader.trim()) return null;
+  const raw = hostHeader.trim().toLowerCase();
+  // Reject whitespace or trailing DNS root dots
+  if (/\s/.test(raw)) return null;
+  try {
+    const u = new URL(`http://${raw}`);
+    if (u.username || u.password || u.pathname !== "/" || u.search || u.hash) return null;
+    if (u.hostname.endsWith(".")) return null;
+    return { hostname: u.hostname, port: u.port ? Number(u.port) : 80 };
+  } catch {
+    return null;
+  }
+}
+
+function checkHostAndOrigin(req, ctx) {
+  const { allowedHosts, actualPort } = ctx;
+  const parsedHost = parseHostHeader(req.headers["host"]);
+  if (!parsedHost || !allowedHosts.has(parsedHost.hostname) || parsedHost.port !== actualPort) {
+    throw new HttpError(403, "Forbidden: invalid Host header");
+  }
+
+  const origin = req.headers["origin"];
+  if (origin !== undefined) {
+    const rawOrigin = String(origin).trim();
+    if (!rawOrigin || rawOrigin.toLowerCase() === "null") {
+      throw new HttpError(403, "Forbidden: cross-site Origin rejected");
+    }
+    let u;
+    try {
+      u = new URL(rawOrigin);
+    } catch {
+      throw new HttpError(403, "Forbidden: malformed Origin header");
+    }
+    const oPort = u.port ? Number(u.port) : (u.protocol === "https:" ? 443 : 80);
+    if (
+      (u.protocol !== "http:" && u.protocol !== "https:") ||
+      !allowedHosts.has(u.hostname.toLowerCase()) ||
+      oPort !== actualPort
+    ) {
+      throw new HttpError(403, "Forbidden: cross-site Origin rejected");
+    }
+  }
+
+  const method = (req.method || "GET").toUpperCase();
+  const referer = req.headers["referer"];
+  if (referer !== undefined && (method === "POST" || method === "PATCH" || method === "DELETE" || method === "PUT")) {
+    let u;
+    try {
+      u = new URL(String(referer).trim());
+    } catch {
+      throw new HttpError(403, "Forbidden: malformed Referer header");
+    }
+    const rPort = u.port ? Number(u.port) : (u.protocol === "https:" ? 443 : 80);
+    if (
+      (u.protocol !== "http:" && u.protocol !== "https:") ||
+      !allowedHosts.has(u.hostname.toLowerCase()) ||
+      rPort !== actualPort
+    ) {
+      throw new HttpError(403, "Forbidden: cross-site Referer rejected");
+    }
+  }
+}
+
+function requireJsonContentType(req) {
+  const ct = String(req.headers["content-type"] || "").trim().toLowerCase();
+  const mediaType = ct.split(";")[0].trim();
+  if (mediaType !== "application/json") {
+    throw new HttpError(415, "Unsupported Media Type: Content-Type must be application/json");
+  }
 }
 
 async function handle(req, res, ctx) {
   const { db, token } = ctx;
   const method = (req.method || "GET").toUpperCase();
+
+  // Enforce Host & same-origin checks before everything else
+  checkHostAndOrigin(req, ctx);
+
+  // Reject cross-site CORS preflight cleanly (no permissive CORS headers)
+  if (method === "OPTIONS") {
+    throw new HttpError(405, "Method Not Allowed");
+  }
+
   const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
   const pathname = url.pathname;
   const query = url.searchParams;
@@ -83,6 +172,10 @@ async function handle(req, res, ctx) {
   if (!checkAuth(req, token)) {
     sendJson(res, 401, { ok: false, error: "Unauthorized" });
     return;
+  }
+
+  if (method === "POST" || method === "PATCH") {
+    requireJsonContentType(req);
   }
 
   // ---- Health ----
@@ -180,7 +273,8 @@ async function handle(req, res, ctx) {
     const id = decodeURIComponent(pathname.slice("/v1/entries/".length)).trim();
     if (!id) throw new HttpError(400, "Entry id is required");
     const hard = query.get("hard") === "1" || query.get("hard") === "true";
-    const result = db.forget(id, { hard });
+    const purge = query.get("purge") === "1" || query.get("purge") === "true";
+    const result = db.forget(id, { hard, purge });
     if (!result.ok) throw new HttpError(404, result.message || "Entry not found");
     sendJson(res, 200, result);
     return;
@@ -250,19 +344,25 @@ async function handle(req, res, ctx) {
   // ---- Import ----
   if (method === "POST" && pathname === "/v1/import") {
     const body = await parseJsonBody(req);
-    const { inputPath, format, mode, dryRun, maxChunks } = body;
+    const { inputPath, format, mode, dryRun, maxChunks, allowCustomTraits } = body;
     if (typeof inputPath !== "string" || !inputPath) {
       throw new HttpError(400, "Field 'inputPath' is required");
     }
-    const result = await importSource(db, inputPath, { format, mode, dryRun, maxChunks });
-    sendJson(res, 200, result);
+    const result = await importSource(db, inputPath, {
+      format,
+      mode,
+      dryRun,
+      maxChunks,
+      allowCustomTraits: Boolean(allowCustomTraits),
+    });
+    sendJson(res, result?.ok ? 200 : 400, result);
     return;
   }
 
   // ---- Ingest ----
   if (method === "POST" && pathname === "/v1/ingest") {
     const body = await parseJsonBody(req);
-    const { entries, source, traitHints } = body;
+    const { entries, source, traitHints, allowCustomTraits } = body;
     if (!Array.isArray(entries)) {
       throw new HttpError(400, "Field 'entries' must be an array");
     }
@@ -274,7 +374,11 @@ async function handle(req, res, ctx) {
       const reason = Array.isArray(traitHints)
         ? (source ?? "ingest")
         : (traitHints.reason ?? source ?? "ingest");
-      const tuned = db.tune({ changes, reason });
+      const tuned = db.tune({
+        changes,
+        reason,
+        allowCustom: Boolean(allowCustomTraits),
+      });
       sendJson(res, 200, { ...result, tuned });
       return;
     }
@@ -337,14 +441,22 @@ export async function startServer({
   host = "127.0.0.1",
   port = 3847,
   token = "",
-  allowInsecureRemote = false,
 } = {}) {
   const normalizedHost = String(host || "127.0.0.1").trim().toLowerCase();
-  if (!LOOPBACK_HOSTS.has(normalizedHost) && !token && !allowInsecureRemote) {
-    throw new Error(
-      `Refusing to bind non-loopback host "${host}" without --token authentication. Pass --token <secret> to protect local memory & file endpoints.`
-    );
+  const isLoopback = LOOPBACK_HOSTS.has(normalizedHost);
+  let effectiveToken = typeof token === "string" ? token.trim() : "";
+  let generatedToken = false;
+
+  if (!effectiveToken) {
+    if (!isLoopback) {
+      throw new Error(
+        `Refusing to bind non-loopback host "${host}" without --token authentication. Pass --token <secret> to protect local memory & file endpoints.`
+      );
+    }
+    effectiveToken = crypto.randomBytes(24).toString("hex");
+    generatedToken = true;
   }
+
   let instance = db;
   const ownedDb = !instance;
   if (!instance) {
@@ -354,7 +466,12 @@ export async function startServer({
     instance = new SoulBookDB(dir);
   }
 
-  const ctx = { db: instance, token };
+  const allowedHosts = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+  if (!isLoopback && normalizedHost && normalizedHost !== "0.0.0.0" && normalizedHost !== "::") {
+    allowedHosts.add(normalizedHost);
+  }
+
+  const ctx = { db: instance, token: effectiveToken, allowedHosts, actualPort: Number(port) || 3847 };
 
   const server = http.createServer((req, res) => {
     handleSafely(req, res, ctx).catch((err) => {
@@ -380,6 +497,7 @@ export async function startServer({
 
   const addr = server.address();
   const actualPort = addr && typeof addr === "object" ? addr.port : port;
+  ctx.actualPort = actualPort;
   const url = `http://${host}:${actualPort}`;
 
   const close = () =>
@@ -393,5 +511,5 @@ export async function startServer({
       });
     });
 
-  return { server, url, close };
+  return { server, url, token: effectiveToken, generatedToken, close };
 }

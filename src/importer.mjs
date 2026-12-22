@@ -660,28 +660,56 @@ export function heuristicExtract(turns) {
 }
 
 // ────────────────────────────────────────────────────────────────────────────
-// LLM credential resolution
+// LLM credential resolution (coherent provider/key/base/model selection)
 // ────────────────────────────────────────────────────────────────────────────
 
-function resolveLlmCreds({ apiBase, apiKey, model } = {}) {
-  const envKey =
-    process.env.SOULBOOK_LLM_KEY ||
-    process.env.DEEPSEEK_API_KEY ||
-    process.env.OPENAI_API_KEY ||
-    "";
+export function resolveLlmCreds({ apiBase, apiKey, model, env = process.env } = {}) {
+  const clean = (v) => (typeof v === "string" ? v.trim() : "");
+  const explicitKey = clean(apiKey);
+  const explicitBase = clean(apiBase);
+  const explicitModel = clean(model);
 
-  const key = apiKey || envKey;
-  const useDeepSeek = Boolean(process.env.DEEPSEEK_API_KEY);
+  if (explicitKey) {
+    return {
+      provider: "custom",
+      apiKey: explicitKey,
+      apiBase: explicitBase || clean(env.SOULBOOK_LLM_BASE) || "https://api.openai.com/v1",
+      model: explicitModel || clean(env.SOULBOOK_LLM_MODEL) || "gpt-4o-mini",
+    };
+  }
 
-  const defaultBase = useDeepSeek
-    ? "https://api.deepseek.com/v1"
-    : "https://api.openai.com/v1";
-  const defaultModel = useDeepSeek ? "deepseek-chat" : "gpt-4o-mini";
+  if (clean(env.SOULBOOK_LLM_KEY)) {
+    return {
+      provider: "soulbook",
+      apiKey: clean(env.SOULBOOK_LLM_KEY),
+      apiBase: explicitBase || clean(env.SOULBOOK_LLM_BASE) || "https://api.openai.com/v1",
+      model: explicitModel || clean(env.SOULBOOK_LLM_MODEL) || "gpt-4o-mini",
+    };
+  }
+
+  if (clean(env.DEEPSEEK_API_KEY)) {
+    return {
+      provider: "deepseek",
+      apiKey: clean(env.DEEPSEEK_API_KEY),
+      apiBase: explicitBase || clean(env.DEEPSEEK_API_BASE) || "https://api.deepseek.com/v1",
+      model: explicitModel || clean(env.DEEPSEEK_MODEL) || "deepseek-chat",
+    };
+  }
+
+  if (clean(env.OPENAI_API_KEY)) {
+    return {
+      provider: "openai",
+      apiKey: clean(env.OPENAI_API_KEY),
+      apiBase: explicitBase || clean(env.OPENAI_API_BASE) || "https://api.openai.com/v1",
+      model: explicitModel || clean(env.OPENAI_MODEL) || "gpt-4o-mini",
+    };
+  }
 
   return {
-    apiKey: key,
-    apiBase: apiBase || defaultBase,
-    model: model || defaultModel,
+    provider: "none",
+    apiKey: "",
+    apiBase: explicitBase || clean(env.SOULBOOK_LLM_BASE) || "https://api.openai.com/v1",
+    model: explicitModel || clean(env.SOULBOOK_LLM_MODEL) || "gpt-4o-mini",
   };
 }
 
@@ -689,26 +717,39 @@ function resolveLlmCreds({ apiBase, apiKey, model } = {}) {
 // Prompt builders
 // ────────────────────────────────────────────────────────────────────────────
 
-function buildAiPrompt(chunkText) {
-  return [
+const DEFAULT_PROMPT_TRAITS = ["concise", "proactive", "warmth", "directness", "humor", "rigor"];
+
+export function buildAiPrompt(chunkText, allowedTraits = DEFAULT_PROMPT_TRAITS) {
+  const traitKeys = Array.isArray(allowedTraits) && allowedTraits.length ? allowedTraits : DEFAULT_PROMPT_TRAITS;
+  const exampleTraits = Object.fromEntries(traitKeys.slice(0, 2).map((k) => [k, 0]));
+  const systemPrompt = [
     "You distill chat logs into durable memory entries for SoulBook v2.",
     "Read the conversation chunk and extract stable facts about the USER only.",
     "",
     "Return ONLY valid JSON with this exact shape:",
-    '{"entries":[{"chapter":"01-people|02-prefs|03-memes|04-knowledge","title":"...","fact":"<=60 chars concise fact","tags":["..."],"replaces":""}],"traitHints":{"clingy":0}}',
+    `{"entries":[{"chapter":"01-people|02-prefs|03-memes|04-knowledge","title":"...","fact":"<=60 chars concise fact","tags":["..."],"replaces":""}],"traitHints":${JSON.stringify(exampleTraits)}}`,
     "",
     "Chapters: 01-people (identity, relationships, location, work), 02-prefs (preferences, habits, likes, dislikes), 03-memes (in-jokes, recurring phrases), 04-knowledge (skills, projects, domain knowledge).",
-    "traitHints: integers in [-4, 4] keyed by trait name (e.g. clingy, playful, nerdy, formal). Omit any unsure trait.",
+    `Allowed traitHints keys for the current preset: ${traitKeys.join(", ")}. Integers in [-4, 4]; omit any unsure trait.`,
     "Do NOT extract assistant chatter or transient content. Skip anything that is not about the user.",
     "Return ONLY the JSON object — no prose, no markdown fences.",
-    "",
+  ].join("\n");
+
+  const userPrompt = [
     "=== CONVERSATION CHUNK ===",
-    chunkText,
+    String(chunkText ?? ""),
     "=== END CHUNK ===",
   ].join("\n");
+
+  return [
+    { role: "system", content: systemPrompt },
+    { role: "user", content: userPrompt },
+  ];
 }
 
-function buildPlanPromptTemplate() {
+function buildPlanPromptTemplate(allowedTraits = DEFAULT_PROMPT_TRAITS) {
+  const traitKeys = Array.isArray(allowedTraits) && allowedTraits.length ? allowedTraits : DEFAULT_PROMPT_TRAITS;
+  const exampleTraits = Object.fromEntries(traitKeys.slice(0, 2).map((k) => [k, 0]));
   return [
     "# SoulBook v2 — Chat Log Distillation Prompt",
     "",
@@ -726,7 +767,7 @@ function buildPlanPromptTemplate() {
     '      "replaces": ""',
     "    }",
     "  ],",
-    '  "traitHints": { "clingy": 0, "playful": 0 }',
+    `  "traitHints": ${JSON.stringify(exampleTraits)}`,
     "}",
     "",
     "## Rules",
@@ -734,7 +775,7 @@ function buildPlanPromptTemplate() {
     "- 02-prefs: preferences, habits, likes, dislikes",
     "- 03-memes: in-jokes, recurring phrases, callbacks",
     "- 04-knowledge: skills, projects, domain knowledge",
-    "- traitHints: integers in [-4, 4], omit if unsure",
+    `- traitHints: allowed keys for current preset are [${traitKeys.join(", ")}], integers in [-4, 4], omit if unsure`,
     "- Extract only durable facts about the user",
     "- Skip assistant content and transient chatter",
     "- No prose, no code fences — JSON only",
@@ -753,18 +794,28 @@ function buildPlanPromptTemplate() {
 // AI distillation
 // ────────────────────────────────────────────────────────────────────────────
 
-function parseAiResponse(content) {
+export function parseAiResponse(content) {
   let str = String(content ?? "").trim();
-  if (!str) return { entries: [], traitHints: {} };
+  if (!str) {
+    return { ok: false, error: "empty assistant content", entries: [], traitHints: {} };
+  }
   const start = str.indexOf("{");
   const end = str.lastIndexOf("}");
-  if (start >= 0 && end > start) str = str.slice(start, end + 1);
+  if (start < 0 || end <= start) {
+    return { ok: false, error: "response does not contain a JSON object", entries: [], traitHints: {} };
+  }
+  str = str.slice(start, end + 1);
   const parsed = safeJsonParse(str);
-  if (!parsed || typeof parsed !== "object") return { entries: [], traitHints: {} };
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, error: "invalid JSON object in assistant content", entries: [], traitHints: {} };
+  }
+  if (parsed.entries !== undefined && !Array.isArray(parsed.entries)) {
+    return { ok: false, error: "field 'entries' must be an array", entries: [], traitHints: {} };
+  }
   const rawEntries = Array.isArray(parsed.entries) ? parsed.entries : [];
   const entries = [];
   for (const item of rawEntries) {
-    if (!item || typeof item !== "object") continue;
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const fact = String(item.fact ?? "").trim().slice(0, 120);
     if (!fact) continue;
     const chapter = String(item.chapter ?? "02-prefs").trim() || "02-prefs";
@@ -774,13 +825,14 @@ function parseAiResponse(content) {
     entries.push({ chapter, title, fact, tags, replaces });
   }
   const traitHints = {};
-  if (parsed.traitHints && typeof parsed.traitHints === "object") {
+  if (parsed.traitHints && typeof parsed.traitHints === "object" && !Array.isArray(parsed.traitHints)) {
     for (const [k, v] of Object.entries(parsed.traitHints)) {
+      const key = String(k || "").trim();
       const n = Math.trunc(Number(v));
-      if (Number.isFinite(n) && n !== 0) traitHints[k] = Math.max(-4, Math.min(4, n));
+      if (key && Number.isFinite(n) && n !== 0) traitHints[key] = Math.max(-4, Math.min(4, n));
     }
   }
-  return { entries, traitHints };
+  return { ok: true, entries, traitHints };
 }
 
 export async function aiDistillChunks(chunks, llmOpts = {}) {
@@ -791,11 +843,15 @@ export async function aiDistillChunks(chunks, llmOpts = {}) {
   const url = creds.apiBase.replace(/\/+$/, "") + "/chat/completions";
   const allEntries = [];
   const mergedHints = {};
+  const chunkErrors = [];
+  let succeededChunks = 0;
   let failedChunks = 0;
+  let emptyChunks = 0;
 
-  for (const chunk of chunks) {
+  for (let idx = 0; idx < chunks.length; idx++) {
+    const chunk = chunks[idx];
     try {
-      const messages = buildAiPrompt(chunk.text);
+      const messages = buildAiPrompt(chunk.text, llmOpts.allowedTraits);
       const res = await fetch(url, {
         method: "POST",
         headers: {
@@ -810,21 +866,77 @@ export async function aiDistillChunks(chunks, llmOpts = {}) {
         signal: AbortSignal.timeout(Number(llmOpts.timeoutMs) || 60000),
       });
       if (!res.ok) {
+        let detail = "";
+        try {
+          detail = (await res.text()).slice(0, 200);
+        } catch {}
         failedChunks += 1;
+        chunkErrors.push({
+          chunkIndex: idx + 1,
+          status: res.status,
+          reason: `HTTP ${res.status}${detail ? `: ${detail}` : ""}`,
+        });
         continue;
       }
-      const data = await res.json();
-      const content = data?.choices?.[0]?.message?.content ?? "";
+      let data;
+      try {
+        data = await res.json();
+      } catch (jsonErr) {
+        failedChunks += 1;
+        chunkErrors.push({
+          chunkIndex: idx + 1,
+          status: res.status,
+          reason: `Invalid provider JSON: ${jsonErr?.message || jsonErr}`,
+        });
+        continue;
+      }
+      const content = data?.choices?.[0]?.message?.content;
+      if (typeof content !== "string" || !content.trim()) {
+        failedChunks += 1;
+        chunkErrors.push({
+          chunkIndex: idx + 1,
+          status: res.status,
+          reason: "Malformed provider response: missing choices[0].message.content",
+        });
+        continue;
+      }
       const out = parseAiResponse(content);
+      if (!out.ok) {
+        failedChunks += 1;
+        chunkErrors.push({
+          chunkIndex: idx + 1,
+          status: res.status,
+          reason: `Malformed distillation payload: ${out.error}`,
+        });
+        continue;
+      }
+      succeededChunks += 1;
+      if (out.entries.length === 0 && Object.keys(out.traitHints).length === 0) {
+        emptyChunks += 1;
+      }
       allEntries.push(...out.entries);
       for (const [k, v] of Object.entries(out.traitHints)) {
         mergedHints[k] = Math.max(-8, Math.min(8, (mergedHints[k] || 0) + v));
       }
-    } catch {
+    } catch (err) {
       failedChunks += 1;
+      chunkErrors.push({
+        chunkIndex: idx + 1,
+        status: 0,
+        reason: String(err?.message || err),
+      });
     }
   }
-  return { entries: allEntries, traitHints: mergedHints, failedChunks, model: creds.model };
+  return {
+    entries: allEntries,
+    traitHints: mergedHints,
+    succeededChunks,
+    failedChunks,
+    emptyChunks,
+    chunkErrors,
+    model: creds.model,
+    provider: creds.provider,
+  };
 }
 
 function collectFiles(inputPath, maxFiles = 20) {
@@ -855,6 +967,8 @@ export async function importSource(db, inputPath, options = {}) {
     apiBase,
     apiKey,
     model,
+    allowCustomTraits = false,
+    timeoutMs,
   } = options || {};
 
   if (!inputPath || !fs.existsSync(inputPath)) {
@@ -885,6 +999,9 @@ export async function importSource(db, inputPath, options = {}) {
   const truncated = truncatedTurns > 0;
   const creds = resolveLlmCreds({ apiBase, apiKey, model });
   const chosenMode = mode === "auto" ? (creds.apiKey ? "ai" : "heuristic") : mode;
+  const allowedTraits = db && typeof db.view === "function"
+    ? Object.keys(db.view("traits") || {})
+    : DEFAULT_PROMPT_TRAITS;
 
   const truncationWarning = truncated
     ? `Input reached --max-chunks=${maxChunks}: ${chunkedTurns}/${allTurns.length} turns included (${truncatedTurns} older/remaining turns skipped). Re-run with a larger --max-chunks to process more.`
@@ -908,19 +1025,45 @@ export async function importSource(db, inputPath, options = {}) {
         preview: c.text.slice(0, 120).replace(/\s+/g, " "),
         text: c.text,
       })),
-      promptTemplate: buildPlanPromptTemplate(),
+      promptTemplate: buildPlanPromptTemplate(allowedTraits),
     };
   }
 
   let extracted = [];
   let traitHints = {};
   let failedChunks = 0;
+  let succeededChunks = 0;
+  let emptyChunks = 0;
+  let chunkErrors = [];
 
   if (chosenMode === "ai") {
-    const res = await aiDistillChunks(chunks, { apiBase, apiKey, model });
+    const res = await aiDistillChunks(chunks, { apiBase, apiKey, model, allowedTraits, timeoutMs });
     extracted = res.entries;
     traitHints = res.traitHints;
     failedChunks = res.failedChunks;
+    succeededChunks = res.succeededChunks;
+    emptyChunks = res.emptyChunks;
+    chunkErrors = res.chunkErrors;
+
+    if (chunks.length > 0 && failedChunks === chunks.length) {
+      return {
+        ok: false,
+        mode: chosenMode,
+        dryRun: !!dryRun,
+        files: files.length,
+        formats: Array.from(detectedFormats),
+        totalTurns: allTurns.length,
+        processedTurns: chunkedTurns,
+        truncated,
+        truncatedTurns,
+        chunks: chunks.length,
+        succeededChunks: 0,
+        failedChunks,
+        chunkErrors,
+        extractedCount: 0,
+        error: `AI distillation failed for all ${failedChunks}/${chunks.length} chunk(s): ${chunkErrors[0]?.reason || "unknown error"}`,
+      };
+    }
   } else {
     const h = heuristicExtract(allTurns);
     extracted = Array.isArray(h) ? h : (Array.isArray(h?.entries) ? h.entries : []);
@@ -933,22 +1076,40 @@ export async function importSource(db, inputPath, options = {}) {
   }
   let tuneResult = null;
   if (!dryRun && db && Object.keys(traitHints).length) {
-    tuneResult = db.tune({ changes: traitHints, reason: "聊天记录导入演化" });
+    tuneResult = db.tune({
+      changes: traitHints,
+      reason: "聊天记录导入演化",
+      allowCustom: Boolean(allowCustomTraits),
+    });
+  }
+
+  const partialFailure = chosenMode === "ai" && failedChunks > 0 && succeededChunks > 0;
+  const warnings = [];
+  if (chosenMode !== "heuristic" && truncationWarning) warnings.push(truncationWarning);
+  if (partialFailure) {
+    warnings.push(`AI distillation partially failed: ${failedChunks}/${chunks.length} chunk(s) failed (${succeededChunks} succeeded).`);
+  }
+  if (chosenMode === "ai" && failedChunks === 0 && extracted.length === 0 && emptyChunks > 0) {
+    warnings.push(`AI provider returned valid JSON with 0 extractable facts across ${emptyChunks} chunk(s).`);
   }
 
   return {
     ok: true,
     mode: chosenMode,
     dryRun: !!dryRun,
+    partialFailure,
     files: files.length,
     formats: Array.from(detectedFormats),
     totalTurns: allTurns.length,
     processedTurns: chosenMode === "heuristic" ? allTurns.length : chunkedTurns,
     truncated: chosenMode === "heuristic" ? false : truncated,
     truncatedTurns: chosenMode === "heuristic" ? 0 : truncatedTurns,
-    warning: chosenMode === "heuristic" ? undefined : truncationWarning,
+    warning: warnings.length ? warnings.join(" ") : undefined,
     chunks: chunks.length,
+    succeededChunks,
     failedChunks,
+    emptyChunks,
+    chunkErrors,
     extractedCount: extracted.length,
     preview: extracted.slice(0, 8),
     ingest: ingestStats,

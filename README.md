@@ -14,7 +14,7 @@
 <h3>Own your AI's memory &amp; evolving personality in ONE portable file (<code>soulbook.db</code>).</h3>
 
 <p>
-  Import your ChatGPT, Claude, or WeChat history in 30 seconds. Plug into <b>Claude Code</b>, <b>Cursor</b>, <b>Codex</b>, <b>Antigravity</b>, or any AI companion — <b>zero external dependencies, zero Docker, 100% prompt KV-cache safe.</b>
+  Import your ChatGPT, Claude, or WeChat history in 30 seconds. Plug into <b>Claude Code</b>, <b>Cursor</b>, <b>Codex</b>, <b>Antigravity</b>, or any AI companion — <b>zero external dependencies, zero Docker, frozen L0 prefix for prompt-cache friendliness.</b>
 </p>
 
 <p>
@@ -52,8 +52,8 @@ You: "Pulling an all-nighter, what drink should I grab to stay awake?"   # zero 
 | :--- | :--- | :--- | :--- |
 | **Dependencies & Setup** | None | Docker / Qdrant / Cloud APIs | **0 external deps** (Node 22.5+ built-in SQLite+FTS5) |
 | **Portability** | Scattered `.md` files | DB migration / vendor lock-in | **Single `soulbook.db` file** (copy & go) |
-| **LLM Prompt KV-Cache** | Breaks on every edit | Varies | **100% preserved** (frozen ~68-char L0 prefix) |
-| **Casual Chat Overhead** | Scans/injects anyway | Embedding API call + latency | **0 SQL · `0.005 ms` · 0 tokens** (100% skip rate) |
+| **Prompt Prefix Stability** | Breaks on every edit | Varies | **Frozen ~68-char L0 prefix** (0 observed mid-session mutations) |
+| **Casual Chat Overhead** | Scans/injects anyway | Embedding API call + latency | **Zero-SQL in-process gate** (`~0.005 ms` in-process `route()`, 0 injected tokens) |
 | **Paraphrased Recall** | Literal grep only | Requires embedding infra | **Built-in bilingual concept bridge + opt-in Ollama/OpenAI Hybrid Vectors** |
 | **Bring Existing History** | Manual copy-paste | Custom scripts | **Built-in ChatGPT / Claude / WeChat / JSONL / TXT importer** |
 | **Personality Evolution** | Static prompt | None | **Pluggable presets (`assistant`/`engineer`/`companion`) + `±8` guardrails + rollback** |
@@ -67,7 +67,7 @@ You: "Pulling an all-nighter, what drink should I grab to stay awake?"   # zero 
 flowchart LR
   H["ChatGPT · Claude · WeChat · TXT"] -->|"soulbook import"| DB[("soulbook.db\nSQLite WAL + FTS5 + Optional Float32 Vectors")]
   W["Zero-Key Web Learn\n(Domestic + Global)"] -->|"soulbook learn"| DB
-  DB -->|"0.005ms Casual Gate\n+ FTS5 / Concept / Hybrid RRF"| I1["UNIX --json CLI & SKILL.md"]
+  DB -->|"In-Process Casual Gate\n+ FTS5 / Concept / Hybrid RRF"| I1["UNIX --json CLI & SKILL.md"]
   DB --> I2["MCP Server (soulbook-mcp)"]
   DB --> I3["OpenAPI 3.1 REST (soulbook serve)"]
   DB --> I4["Zero-Touch Auto-Recall Hooks"]
@@ -118,9 +118,10 @@ node bin/soulbook.mjs write --chapter 02-prefs --title "Drinks" \
 # Recall (works for both literal & paraphrased queries)
 node bin/soulbook.mjs route "all-nighter drink recommendation" --dir ~/.soulbook
 
-# Inspect & surgically forget any wrong memory
+# Inspect & forget any wrong memory (default: archive; --hard: row delete; --purge: overwrite + VACUUM + WAL checkpoint)
 node bin/soulbook.mjs list --dir ~/.soulbook
 node bin/soulbook.mjs forget <entry_id> --dir ~/.soulbook
+node bin/soulbook.mjs forget <entry_id> --purge --dir ~/.soulbook
 
 # Periodically merge duplicates & archive stale unreferenced L1 noise
 node bin/soulbook.mjs dream --decay-days 45 --dir ~/.soulbook
@@ -164,45 +165,46 @@ soulbook preset [assistant|engineer|companion]
 soulbook prefix [--refresh] [--json]
 soulbook route "<query>" [--top 3] [--force] [--hybrid] [--json]
 soulbook embed [--force] [--json]
-soulbook write --chapter <ch> --fact "<text>" [--title "..."] [--tags "a,b"] [--replaces "..."] [--delta 1] [--json]
+soulbook write --chapter <ch> --fact "<text>" [--title "..."] [--tags "a,b"] [--replaces "<id-or-keyword>"] [--delta 1] [--json]
 soulbook list [--chapter <ch>] [--level 1|2|3] [--limit 50] [--json]
-soulbook forget <id> [--hard] [--json]
+soulbook forget <id> [--hard|--purge] [--json]
 soulbook tune --set humor=+5,concise=+3 [--allow-custom] [--reason "..."] [--json]
 soulbook rollback [snapshotId] [--json]
 soulbook dream [--decay-days 45] [--dry-run] [--json]
-soulbook import <file-or-dir> [--format auto|chatgpt|claude|wechat|jsonl|text] [--mode ai|plan|heuristic] [--dry-run] [--json]
-soulbook ingest --stdin [--json]
+soulbook import <file-or-dir> [--format auto|chatgpt|claude|wechat|jsonl|text] [--mode ai|plan|heuristic] [--allow-custom] [--dry-run] [--json]
+soulbook ingest --stdin [--allow-custom] [--json]
 soulbook learn "<query>" [--scope auto|cn|global] [--json]
 soulbook export [--format json|md] [--out <file>]
 soulbook mcp [--dir <path>]
-soulbook serve [--port 3847] [--host 127.0.0.1] [--token <secret>]
+soulbook serve [--port 3847] [--host 127.0.0.1] [--token <secret>]   # Bearer auth mandatory (auto-generated on loopback if omitted)
 ```
 
 </details>
 
 ---
 
-## Real Reproducible Benchmark (`npm run bench`)
+## Reproducible In-Process Microbenchmark (`npm run bench`)
 
 Workload: **10,000 distinct seeded memories · 200 turns (70% casual / 30% targeted) · 20 mid-session writes.**  
-Single portable `soulbook.db` size for 10,000 distinct entries: **11.6 MB**.
+Single portable `soulbook.db` size for 10,000 distinct entries: **11.6 MB**.  
+*(Note: timings measure in-process `SoulBookDB` calls excluding CLI/hook process startup; prefix stability and character reduction are computed from observed string lengths, not provider KV-cache billing telemetry.)*
 
 | Metric | Naive Dump-All | **SoulBook (SQLite+FTS5)** |
 | :--- | ---: | ---: |
 | Frozen L0 prefix size | 584,446 chars | **68 chars** |
-| Mid-session prefix mutations | 20 | **0** |
-| KV-cache preservation rate | 90.0% | **100.0%** |
-| Casual-chat zero-SQL skip rate | 0.0% | **100.0%** |
-| Avg casual gate latency | — | **0.005 ms** |
-| Avg FTS5 lookup @ 10,000 distinct rows | — | **23.7 ms** |
-| p99 FTS5 lookup @ 10,000 distinct rows | — | **27.9 ms** |
+| Observed mid-session L0 prefix mutations | 20 | **0** |
+| In-process L0 prefix stability rate (observed) | 90.0% | **100.0%** |
+| Casual-chat zero-SQL skip rate (in-process) | 0.0% | **100.0%** |
+| Avg in-process `route()` casual gate latency | — | **~0.005 ms** |
+| Avg in-process FTS5 lookup @ 10,000 distinct rows | — | **~23.7 ms** |
+| p99 in-process FTS5 lookup @ 10,000 distinct rows | — | **~27.9 ms** |
 | Targeted recall hit rate | — | **100.0%** |
-| Uncached prompt token savings | — | **99.69%** |
+| Formula-estimated uncached prompt char reduction | — | **~99.69%** |
 
 Verify on **any** Windows / macOS / Linux machine in seconds:
 ```bash
-npm test       # 14 end-to-end & concurrency torture tests (3s)
-npm run bench  # 10,000-row reproducible benchmark
+npm test       # full automated regression, security & concurrency test suite
+npm run bench  # 10,000-row in-process microbenchmark
 ```
 
 ---
