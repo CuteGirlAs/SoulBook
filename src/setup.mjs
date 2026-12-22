@@ -7,11 +7,23 @@ import { SoulBookDB, PERSONA_PRESETS } from "./db.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 
-function buildInstalledSkillMd({ repoRoot, bookDir }) {
+function buildInstalledSkillMd({ repoRoot, bookDir, cursorMdc = false }) {
   const cliPath = path.join(repoRoot, "bin", "soulbook.mjs").replace(/\\/g, "/");
   const normalizedDir = path.resolve(bookDir).replace(/\\/g, "/");
   const templatePath = path.join(repoRoot, "SKILL.md");
   let base = fs.existsSync(templatePath) ? fs.readFileSync(templatePath, "utf8") : "";
+  if (cursorMdc) {
+    // Strip SKILL.md frontmatter and prepend Cursor alwaysApply frontmatter
+    base = base.replace(/^---[\s\S]*?---\s*/, "");
+    base = [
+      "---",
+      "description: SoulBook persistent memory & evolving personality engine (always active)",
+      "alwaysApply: true",
+      "---",
+      "",
+      base,
+    ].join("\n");
+  }
   const localBlock = [
     "",
     "## Local Installation (Auto-configured by `soulbook setup`)",
@@ -24,6 +36,57 @@ function buildInstalledSkillMd({ repoRoot, bookDir }) {
     "",
   ].join("\n");
   return base.trimEnd() + "\n" + localBlock;
+}
+
+function wireClaudeHooks(settingsPath, sessionCmd, recallCmd) {
+  let obj = {};
+  if (fs.existsSync(settingsPath)) {
+    try {
+      obj = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) obj = {};
+    } catch {
+      obj = {};
+    }
+  }
+  if (!obj.hooks || typeof obj.hooks !== "object") obj.hooks = {};
+
+  const ensureEventHook = (eventName, cmd, marker) => {
+    const arr = Array.isArray(obj.hooks[eventName]) ? obj.hooks[eventName] : [];
+    const exists = arr.some((group) =>
+      Array.isArray(group?.hooks) && group.hooks.some((h) => String(h?.command || "").includes(marker))
+    );
+    if (!exists) {
+      arr.push({
+        matcher: "",
+        hooks: [{ type: "command", command: cmd }],
+      });
+    }
+    obj.hooks[eventName] = arr;
+  };
+
+  ensureEventHook("SessionStart", sessionCmd, "hooks/session-start.mjs");
+  ensureEventHook("UserPromptSubmit", recallCmd, "hooks/prompt-recall.mjs");
+
+  fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+  fs.writeFileSync(settingsPath, JSON.stringify(obj, null, 2) + "\n", "utf8");
+}
+
+function wireAntigravityHooks(pluginDir, sessionCmd, recallCmd) {
+  fs.mkdirSync(pluginDir, { recursive: true });
+  const hooksJson = {
+    "soulbook-auto-recall": {
+      SessionStart: [{ type: "command", command: sessionCmd, timeout: 5 }],
+      UserPromptSubmit: [{ type: "command", command: recallCmd, timeout: 5 }],
+    },
+  };
+  const pluginJson = {
+    name: "soulbook",
+    displayName: "SoulBook Memory Engine",
+    version: "2.0.0",
+    description: "Automatic session prefix & sub-millisecond memory recall backed by portable soulbook.db.",
+  };
+  fs.writeFileSync(path.join(pluginDir, "hooks.json"), JSON.stringify(hooksJson, null, 2) + "\n", "utf8");
+  fs.writeFileSync(path.join(pluginDir, "plugin.json"), JSON.stringify(pluginJson, null, 2) + "\n", "utf8");
 }
 
 function getClientTargets(homeDir) {
@@ -136,6 +199,7 @@ export function runSetup({
   target = "auto",
   preset = "",
   dryRun = false,
+  installHooks = true,
   homeDir = os.homedir(),
 } = {}) {
   const bookDir = path.resolve(dir || process.env.SOULBOOK_DIR || path.join(homeDir, ".soulbook"));
@@ -172,20 +236,42 @@ export function runSetup({
     }
   }
 
-  const skillContent = buildInstalledSkillMd({ repoRoot: REPO_ROOT, bookDir });
+  const mcpEntry = path.join(REPO_ROOT, "bin", "soulbook-mcp.mjs");
+  const sessionHook = path.join(REPO_ROOT, "hooks", "session-start.mjs").replace(/\\/g, "/");
+  const recallHook = path.join(REPO_ROOT, "hooks", "prompt-recall.mjs").replace(/\\/g, "/");
+  const normDir = bookDir.replace(/\\/g, "/");
+  const sessionCmd = `node "${sessionHook}" --dir "${normDir}"`;
+  const recallCmd = `node "${recallHook}" --dir "${normDir}"`;
+
   const installed = [];
+  const hooksInstalled = [];
   for (const key of selectedKeys) {
     const t = allTargets[key];
+    const skillContent = buildInstalledSkillMd({
+      repoRoot: REPO_ROOT,
+      bookDir,
+      cursorMdc: key === "cursor",
+    });
     if (!dryRun) {
       fs.mkdirSync(path.dirname(t.skillFile), { recursive: true });
       fs.writeFileSync(t.skillFile, skillContent, "utf8");
     }
     installed.push({ client: key, name: t.name, skillFile: t.skillFile, dryRun });
-  }
 
-  const mcpEntry = path.join(REPO_ROOT, "bin", "soulbook-mcp.mjs");
-  const sessionHook = path.join(REPO_ROOT, "hooks", "session-start.mjs");
-  const recallHook = path.join(REPO_ROOT, "hooks", "prompt-recall.mjs");
+    if (installHooks) {
+      if (key === "claude") {
+        const settingsFile = path.join(homeDir, ".claude", "settings.json");
+        if (!dryRun) wireClaudeHooks(settingsFile, sessionCmd, recallCmd);
+        hooksInstalled.push({ client: key, name: t.name, file: settingsFile, dryRun });
+      } else if (key === "antigravity") {
+        const pluginDir = path.join(homeDir, ".gemini", "config", "plugins", "soulbook");
+        if (!dryRun) wireAntigravityHooks(pluginDir, sessionCmd, recallCmd);
+        hooksInstalled.push({ client: key, name: t.name, file: path.join(pluginDir, "hooks.json"), dryRun });
+      } else if (key === "cursor") {
+        hooksInstalled.push({ client: key, name: t.name, file: `${t.skillFile} (alwaysApply: true)`, dryRun });
+      }
+    }
+  }
 
   const mcpConfig = {
     mcpServers: {
@@ -197,8 +283,8 @@ export function runSetup({
   };
 
   const hooksConfig = {
-    SessionStart: `node "${sessionHook}" --dir "${bookDir}"`,
-    UserPromptSubmit: `node "${recallHook}" --dir "${bookDir}"`,
+    SessionStart: sessionCmd,
+    UserPromptSubmit: recallCmd,
   };
 
   const doctor = dryRun ? null : runDoctor({ dir: bookDir, homeDir });
@@ -209,6 +295,7 @@ export function runSetup({
     bookDir,
     db: dbInfo,
     installed,
+    hooksInstalled,
     mcpConfig,
     hooksConfig,
     doctor,

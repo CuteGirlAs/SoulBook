@@ -10,7 +10,7 @@ import { runSetup, runDoctor } from "./setup.mjs";
 
 const VERSION = "2.0.0";
 const BOOLEAN_FLAGS = new Set([
-  "json", "force", "refresh", "dry-run", "stdin", "help", "allow-custom", "yes", "hard", "version", "hybrid",
+  "json", "force", "refresh", "dry-run", "stdin", "help", "allow-custom", "yes", "hard", "version", "hybrid", "no-hooks",
 ]);
 
 function parseArgs(argv) {
@@ -221,15 +221,15 @@ async function main() {
       target: typeof flags.target === "string" ? flags.target : "auto",
       preset: typeof flags.preset === "string" ? flags.preset : "",
       dryRun: Boolean(flags["dry-run"]),
+      installHooks: !Boolean(flags["no-hooks"]),
       homeDir: typeof flags.home === "string" ? flags.home : undefined,
     });
     const lines = [
       `✓ SoulBook setup ${res.dryRun ? "(dry-run) " : ""}complete`,
       `  DB: ${res.db.dbPath} (preset: ${res.db.preset})`,
       `  Skills wired: ${res.installed.length ? res.installed.map((i) => `${i.name} -> ${i.skillFile}`).join("; ") : "(none auto-detected; pass --target claude|cursor|codex|antigravity|all)"}`,
+      `  Auto-Hooks wired: ${res.hooksInstalled?.length ? res.hooksInstalled.map((h) => `${h.name} -> ${h.file}`).join("; ") : "(none / --no-hooks)"}`,
       `  MCP snippet: ${JSON.stringify(res.mcpConfig)}`,
-      `  Hooks: SessionStart=${res.hooksConfig.SessionStart}`,
-      `         UserPromptSubmit=${res.hooksConfig.UserPromptSubmit}`,
     ];
     emit(json, res, lines.join("\n"));
     return;

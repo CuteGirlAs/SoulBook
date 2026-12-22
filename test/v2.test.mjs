@@ -360,8 +360,17 @@ async function main() {
       assert.equal(setupData.ok, true);
       assert.equal(setupData.db.preset, 'engineer');
       assert.equal(setupData.installed.length, 2, 'must auto-wire detected claude & cursor clients');
+      assert.equal(setupData.hooksInstalled.length, 2, 'must auto-wire hooks by default for claude & cursor');
       assert.ok(fs.existsSync(path.join(fakeHome, '.claude', 'skills', 'soulbook', 'SKILL.md')));
-      assert.ok(fs.existsSync(path.join(fakeHome, '.cursor', 'rules', 'soulbook.mdc')));
+      const claudeSettings = JSON.parse(fs.readFileSync(path.join(fakeHome, '.claude', 'settings.json'), 'utf8'));
+      assert.equal(claudeSettings.hooks.SessionStart.length, 1);
+      assert.equal(claudeSettings.hooks.UserPromptSubmit.length, 1);
+      const cursorMdc = fs.readFileSync(path.join(fakeHome, '.cursor', 'rules', 'soulbook.mdc'), 'utf8');
+      assert.ok(cursorMdc.includes('alwaysApply: true'), 'cursor rule must set alwaysApply: true');
+      // Idempotency: running setup twice must NOT duplicate hooks
+      await runCli(['setup', '--dir', bookDir, '--home', fakeHome, '--json']);
+      const claudeSettings2 = JSON.parse(fs.readFileSync(path.join(fakeHome, '.claude', 'settings.json'), 'utf8'));
+      assert.equal(claudeSettings2.hooks.UserPromptSubmit.length, 1, 'setup must not duplicate hooks on re-run');
 
       const rDoc = await runCli(['doctor', '--dir', bookDir, '--home', fakeHome, '--json']);
       assert.equal(rDoc.code, 0, rDoc.stderr);
